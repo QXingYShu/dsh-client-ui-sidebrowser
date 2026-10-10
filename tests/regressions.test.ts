@@ -21,6 +21,7 @@ import type { BrowserDriver } from '../src/browser/driver.ts'
 import type { ScreenshotStream } from '../src/browser/screenshot-stream.ts'
 import { makeDriverStub, makeRequest, makeResponse, settle } from './helpers.ts'
 import { apply as applyClient, SIDEBROWSER_TAB_ID } from '../src/client/surfaces.tsx'
+import { AUTO_ENGINE_ID } from '../src/client/deepseek-web.ts'
 
 /** Build the route table over a stubbed driver and stream. */
 function makeRoutes(driver: BrowserDriver, poll?: ScreenshotStream['poll']): Map<string, WebRoute> {
@@ -578,8 +579,11 @@ describe('client: settings come from the Host, not from compiled-in defaults', (
     try {
       applyClient(client as never)
 
-      // Before the fetch lands, the compiled-in default applies...
-      expect(readCurrentSettings().translationEngine).toBe('youdao')
+      // Before the fetch lands, the compiled-in default applies — and it is the
+      // Host's own default, not a second literal that can drift from it. This
+      // asserted `'youdao'` for years, which is how a client that never reached
+      // the Host quietly sent every sentence to one site.
+      expect(readCurrentSettings().translationEngine).toBe(AUTO_ENGINE_ID)
       // ...and once it lands, the Host's values replace it. Polled rather than
       // timed, because the fetch's completion is what is under test.
       let settings = readCurrentSettings()
@@ -592,6 +596,73 @@ describe('client: settings come from the Host, not from compiled-in defaults', (
     } finally {
       globalThis.fetch = originalFetch
     }
+  })
+})
+
+describe('client: a nested service that throws must not fail the whole boot', () => {
+  // The bug, reported as "the Harness will not start at all" with
+  //   web boot: 1 entry did not activate
+  //   @dsh-external/dsh-client-ui-sidebrowser: failed
+  // and nothing else. `remoteSettingsWriter` read `ctx.remote.settings` with a
+  // plain property access, covering the case where `remote` is absent by relying
+  // on optional chaining. That is correct for a plain object and wrong for this
+  // shell: `remote.settings` is a NESTED service that the context proxy resolves
+  // by trap, and an unresolvable one is answered by THROWING
+  // (`cannot get property "remote.settings" without inject`), never by returning
+  // undefined. So a deployment with no settings controller - a normal
+  // deployment, and every shipped one - turned the bare read into a live throw,
+  // which escaped `apply`, failed the client entry, and aborted the web shell's
+  // entire boot. One optional read took the whole application down with it.
+  //
+  // It survived 510 green tests plus the bundle gate because no fixture ever
+  // modelled the throwing trap: every one of them passed a plain object, where
+  // the optional chain does work.
+
+  /** A shell whose `remote` service throws on nested access, as the real proxy does. */
+  function throwingRemoteShell(): { ctx: Record<string, unknown>; registered: () => boolean } {
+    let registered = false
+    const ctx = {
+      get: (key: string): unknown => {
+        if (key !== 'remote') return undefined
+        return {
+          get settings(): unknown {
+            throw new Error('cannot get property "remote.settings" without inject')
+          },
+        }
+      },
+      inject: (): (() => void) => () => {},
+      effect: (fn: () => unknown): (() => void) => {
+        const dispose = fn()
+        return () => { if (typeof dispose === 'function') dispose() }
+      },
+      slots: {
+        inject: (_name: string, cb: () => unknown): (() => void) => { cb(); return () => {} },
+        register: (record: Record<string, unknown>): (() => void) => {
+          if (record.name === 'sidebar.right.pane.tab') registered = true
+          return () => {}
+        },
+      },
+      sidebarRightTabs: { register: (): (() => void) => () => {} },
+    }
+    return { ctx, registered: () => registered }
+  }
+
+  it('models the trap faithfully - the bare read really does throw', () => {
+    // Without this the case below would pass against the broken code too, which
+    // is the failure mode that let the original bug ship.
+    const { ctx } = throwingRemoteShell()
+    const remote = (ctx.get as (key: string) => { settings: unknown })('remote')
+    expect(() => remote.settings).toThrow(/without inject/)
+  })
+
+  it('applies, and still registers its surfaces, when the settings face is absent', () => {
+    const { ctx, registered } = throwingRemoteShell()
+    ;(globalThis as { __dshSideBrowserApplied?: boolean }).__dshSideBrowserApplied = false
+
+    expect(() => applyClient(ctx as never)).not.toThrow()
+    // The stronger half: `apply` must have run past the throwing read to the end
+    // of its registration work, not merely survived an early exit.
+    expect(registered(), 'the tab body must still register').toBe(true)
   })
 })
 

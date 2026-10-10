@@ -63,15 +63,26 @@ import { en, setRuntimeTranslate, t, zh, type SideBrowserKey } from './locales.t
 import { parseShortcuts } from './shortcuts.ts'
 import { SideBrowserPanel, resolveAddress } from './panel.tsx'
 import { SelectionHost } from './selection-host.tsx'
+import { setRevealHandler } from './selection-popup.tsx'
 import { TRANSLATION_ENGINES } from './deepseek-web.ts'
 import {
+  bindSettingsFace,
+  createSettingsSubscription,
   DEFAULT_SETTINGS,
+  effectiveSettings,
+  readCurrentSettings,
+  readEffectiveSettings,
+  releaseSettingsFace,
+  SETTINGS_ENTRY_IDS,
   SETTINGS_NAMESPACE,
   SideBrowserSettingsCard,
   bindSettingsForm,
-  createSettingsSubscription,
-  effectiveSettings,
+  subscribeSettings,
+  useLiveSettings,
+  writeSetting,
   type EffectiveSettings,
+  type RemoteSettingsWriter,
+  type SettingsSubscription,
   type SideBrowserSettings,
 } from './settings-card.tsx'
 import css from './sidebrowser.module.css'
@@ -177,24 +188,12 @@ function slotRegistry(ctx: ClientContext): SlotRegistry | undefined {
 }
 
 /** Live settings, readable by every surface and updated on each change. */
-interface SettingsFeed {
-  /** The effective settings right now. */
-  read(): SideBrowserSettings
-  /** Observe changes; returns an unsubscribe. */
-  subscribe(listener: (settings: SideBrowserSettings) => void): () => void
-}
-
 /**
- * The settings feed the surfaces read.
- *
- * Assigned by `apply` before any body mounts. The default reads empty, and every
- * surface resolves `undefined` against {@link DEFAULT_SETTINGS}, so a body that
- * somehow renders first still works.
+ * The settings feed the surfaces read is owned by `settings-card.tsx`, which
+ * binds it in {@link bindSettingsFace}. It is empty until `apply` runs, and
+ * every reader resolves `undefined` against {@link DEFAULT_SETTINGS}, so a body
+ * that somehow renders first still works.
  */
-let settingsFeed: SettingsFeed = {
-  read: () => ({}),
-  subscribe: () => () => {},
-}
 
 /**
  * The Host's settings, held for every surface to read.
@@ -220,9 +219,9 @@ function publishHostSettings(next: Record<string, unknown>): void {
 }
 
 /** The stable feed: reads the latest Host settings, notifies on change. */
-const hostSettingsFeed: SettingsFeed = {
+const hostSettingsFeed: SettingsSubscription = {
   read: () => effectiveSettings(hostSettings),
-  subscribe: (listener: (settings: SideBrowserSettings) => void): (() => void) => {
+  subscribe: (listener: (settings: EffectiveSettings) => void): (() => void) => {
     const wrapped = (): void => listener(effectiveSettings(hostSettings))
     settingsListeners.add(wrapped)
     return () => { settingsListeners.delete(wrapped) }
@@ -283,20 +282,6 @@ function sideBrowserDefinition(): SidebarRightTabDefinition {
 }
 
 /**
- * Subscribe a component to the plugin's live settings, with defaults applied.
- *
- * Returns the *effective* shape rather than the raw stored one so a caller gets
- * a total value: no consumer has to remember that `defaultUrl` may be absent, or
- * that the capture interval is stored in milliseconds and used in seconds.
- * @returns the settings with every field defaulted and units converted.
- */
-function useLiveSettings(): EffectiveSettings {
-  const [settings, setSettings] = useState<SideBrowserSettings>(() => settingsFeed.read())
-  useEffect(() => settingsFeed.subscribe(setSettings), [])
-  return effectiveSettings(settings)
-}
-
-/**
  * Pick a translation engine by id, or undefined to let the selection decide.
  *
  * `auto` (the default) hands the choice to `engineForSelection`, which sends a
@@ -351,19 +336,38 @@ function SideBrowserTabBodyInner(props: {
   // params: { url } })`). Honour it once per navigation revision, then leave the
   // URL to the user — re-navigating on every render would throw away their
   // typing and fight their own back button.
+  //
+  // And when the open carried **no** address, only fill a browser that has
+  // nothing in it. Revealing the sidebar mounts this body, so navigating here on
+  // mount turned the translation popup's auto-reveal into a navigation that
+  // overtook the page it was revealing the sidebar to show; see
+  // `shouldNavigateOnMount`.
   const appliedRevision = useRef<number>(-1)
   const requestedUrl = navigation.params !== undefined && 'url' in navigation.params
     ? (navigation.params as { url?: string }).url
     : undefined
-  if (navigation.revision !== appliedRevision.current) {
+  useEffect(() => {
+    if (navigation.revision === appliedRevision.current) return
     appliedRevision.current = navigation.revision
-    const target = resolveAddress(requestedUrl ?? settings.defaultUrl ?? DEFAULT_SETTINGS.defaultUrl)
     // Revision 0 is a seeded record nobody opened by address; navigating then
     // would fight the user every time the shell restores a tab from a layout.
-    if (navigation.revision > 0 && target !== '') {
-      void api.navigate(target)
-    }
-  }
+    if (navigation.revision <= 0) return
+    // An effect rather than the render body: this issues a request, and a body
+    // that navigated during render also re-navigated under StrictMode's double
+    // invocation.
+    let cancelled = false
+    void (async (): Promise<void> => {
+      const currentUrl = requestedUrl === undefined || requestedUrl === ''
+        ? await readCurrentUrl(api)
+        : undefined
+      if (cancelled) return
+      if (!shouldNavigateOnMount({ requestedUrl, currentUrl })) return
+      const target = resolveAddress(requestedUrl ?? settings.defaultUrl ?? DEFAULT_SETTINGS.defaultUrl)
+      if (target === '') return
+      await api.navigate(target)
+    })().catch(() => undefined)
+    return () => { cancelled = true }
+  }, [api, navigation.revision, requestedUrl, settings.defaultUrl])
 
   return (
     <SideBrowserPanel
@@ -420,19 +424,613 @@ function openSideBrowserTab(): void {
   }
 }
 
+/* --- Revealing the column when the agent drives the browser ---------------- */
+
+/** How often the watcher asks the Host whether the agent has driven the page. */
+export const REVEAL_POLL_MS = 2_000
+
+/** The longest a failing watcher waits before trying again. */
+const REVEAL_BACKOFF_MAX_MS = 30_000
+
+/** The slice of the right-Sidebar service the watcher reads. */
+interface SidebarRightFace {
+  /** Whether the column is currently showing its panel. */
+  isExpanded(): boolean
+  /**
+   * The conversation currently on screen, as a live snapshot.
+   *
+   * Structural and optional because a shell that does not serve it is a valid
+   * deployment, not an error: the watcher then treats attribution as unknown and
+   * keeps the old "any activity reveals" behaviour.
+   */
+  mounted?: { getSnapshot?: () => unknown } | undefined
+}
+
 /**
- * The left-sidebar footer row: opens the tab and expands the column.
- * @returns the button.
+ * Read the conversation the sidebar is currently showing.
+ *
+ * Read through a `get()` call rather than off a property because the snapshot is
+ * a store, and a store read outside a subscription is a point-in-time value —
+ * which is exactly what this wants: the question is "where is the user NOW", and
+ * a cached answer would judge a job against the conversation the user has since
+ * left.
+ * @param right - the right-Sidebar service, when present.
+ * @returns the session id, or undefined when it cannot be established.
  */
-function SideBrowserFooterButton(): React.ReactElement {
-  return (
+/**
+ * Whether the user is typing into something a reveal would take the caret from.
+ *
+ * ## The bug this answers
+ *
+ * Expanding the sidebar moves focus into it. When the user clicks the sidebar's
+ * own tab that is exactly what they asked for. When the AGENT opens a page, the
+ * reveal is not a user action at all, and a reveal that lands while the user is
+ * halfway through a prompt pulls the caret out of the message box: reported as
+ * "if I am typing a prompt, the cursor position gets stolen".
+ *
+ * ## How it is decided
+ *
+ * By reading the document's focused element, which is the only thing that actually
+ * knows. A text input or a contenteditable is a person mid-sentence; anything else
+ * — a button, the conversation body, nothing at all — is not. Deliberately NOT
+ * "any element is focused": the conversation column itself is focusable, and
+ * treating that as busy would hold every reveal forever.
+ *
+ * A textarea's own `value` is checked for emptiness, and that is not a
+ * micro-optimisation: an empty focused composer with no text in it has nothing to
+ * lose, and holding the reveal would make the feature feel slow for the common
+ * case of a user who clicked the box and has not started typing. A composition in
+ * progress counts as non-empty even before it commits, because `value` carries the
+ * in-flight text on every engine that supports IME events at all.
+ * @returns whether a reveal should be held.
+ */
+function userIsTyping(): boolean {
+  const active = document.activeElement
+  if (active === null) return false
+  const tag = active.tagName
+  if (tag === 'TEXTAREA') {
+    const value = (active as HTMLTextAreaElement).value
+    return typeof value === 'string' && value.length > 0
+  }
+  if (tag === 'INPUT') {
+    // Checkboxes, radios and buttons are inputs that hold no text; the types that
+    // do are the ones worth protecting.
+    const type = (active as HTMLInputElement).type
+    const textual = type === '' || type === 'text' || type === 'search' || type === 'url' || type === 'email' || type === 'password'
+    if (!textual) return false
+    const value = (active as HTMLInputElement).value
+    return typeof value === 'string' && value.length > 0
+  }
+  return (active as HTMLElement).isContentEditable === true
+}
+
+/**
+ * Call back whenever the user's typing state may have changed.
+ *
+ * Wired to the document's focus events rather than to any specific input, because
+ * the plugin must not know which box the shell's conversation uses — that is the
+ * shell's business, and a plugin reaching into its DOM would break on any redesign.
+ * `focusin`/`focusout` on the document cover every element, including ones that do
+ * not exist yet.
+ *
+ * Capture phase, so a handler that stops propagation cannot hide the change from
+ * this: the reveal's correctness must not depend on the shell's event discipline.
+ * @param listener - called on every focus change.
+ * @returns the unsubscribe.
+ */
+function onUserFocusChange(listener: () => void): () => void {
+  document.addEventListener('focusin', listener, true)
+  document.addEventListener('focusout', listener, true)
+  return () => {
+    document.removeEventListener('focusin', listener, true)
+    document.removeEventListener('focusout', listener, true)
+  }
+}
+
+function readMountedSession(right: SidebarRightFace | undefined): string | undefined {
+  try {
+    // `getSnapshot()`, which is the store engine's own reader — the same one the
+    // shell's React bindings call. Read outside a subscription on purpose: this is
+    // a point-in-time question ("where is the user now"), not a value to render.
+    const value = right?.mounted?.getSnapshot?.()
+    return typeof value === 'string' && value !== '' ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** What one `/reveal` read established. */
+export interface RevealReading {
+  /** The newest sequence number. */
+  seq: number
+  /**
+   * The conversation that produced it, when the Host can name one.
+   *
+   * Absent means "unknown", not "nobody": a Host too old to attribute a call, or
+   * an execution with no agent on it. An unknown activity is treated as possibly
+   * ours, because refusing to reveal on missing bookkeeping would turn a gap into
+   * a feature that silently does nothing.
+   */
+  sessionId?: string
+}
+
+/**
+ * Read the Host's counter of `browser_*` tool calls.
+ *
+ * A plain fetch rather than a route method, because this counter is not part of
+ * the panel's own contract and belongs to the Host half alone; the panel does
+ * not consume it anywhere else. The credentials travel because the Host's fence
+ * is the same one every other route here answers behind.
+ * @returns the newest reading, or undefined when the Host cannot say.
+ */
+async function readRevealSeq(): Promise<RevealReading | undefined> {
+  try {
+    const response = await fetch('/api/sidebrowser/reveal', { credentials: 'same-origin' })
+    if (!response.ok) return undefined
+    const body = await response.json() as { seq?: unknown, sessionId?: unknown }
+    if (typeof body.seq !== 'number' || !Number.isFinite(body.seq)) return undefined
+    return {
+      seq: body.seq,
+      ...(typeof body.sessionId === 'string' && body.sessionId !== '' ? { sessionId: body.sessionId } : {}),
+    }
+  } catch {
+    // A watcher is a background nicety. A network blip, a Host too old to serve
+    // the route, or a plugin being disabled mid-flight are all ordinary states,
+    // and none of them is worth an error the user cannot act on.
+    return undefined
+  }
+}
+
+/** What the reveal watcher needs from the outside world. */
+export interface RevealWatcherOptions {
+  /** The Host's newest counter and the conversation it belongs to. */
+  read: () => Promise<RevealReading | undefined>
+  /** Whether the column is already showing its panel. */
+  isExpanded: () => boolean
+  /** Whether the user wants the column revealed automatically. */
+  enabled: () => boolean
+  /** Open this plugin's tab, which also expands the column. */
+  open: () => void
+  /**
+   * The conversation this watcher belongs to, or undefined when it cannot be named.
+   *
+   * This is what keeps one chat's tool call out of another chat's sidebar. A panel
+   * that knows which conversation it is in can ignore activity attributed to a
+   * different one; a panel that cannot tell keeps the old behaviour, which is to
+   * reveal — a gap in attribution must not silently disable the feature.
+   */
+  sessionId?: () => string | undefined
+  /**
+   * Whether the user is in the middle of something the reveal would interrupt.
+   *
+   * ## Why a reveal has to wait
+   *
+   * Expanding the column moves focus into it — that is the shell's own behaviour,
+   * and it is right when the user asked for the column. It is wrong when the
+   * AGENT asked on the user's behalf while the user was typing: the caret left the
+   * message box mid-sentence, and the user reported exactly that, as "the cursor
+   * position gets stolen".
+   *
+   * So a due reveal is HELD while this says yes, and performed as soon as it says
+   * no. Nothing is lost: the work the agent did is still on screen when the
+   * column opens, a moment later. What is avoided is yanking a half-written
+   * prompt out from under someone.
+   *
+   * Absent means "never hold", which is the behaviour of a shell with nothing to
+   * protect.
+   */
+  busy?: () => boolean
+  /**
+   * Called when a held reveal is still waiting, so the caller can stop holding it.
+   *
+   * Wired to the document's own focus changes: a user who has just clicked away
+   * from the input is done, and waiting out a whole poll interval before showing
+   * them the agent's work would be slow for no reason. The interval is the
+   * backstop, not the mechanism.
+   * @param listener - called when the user's activity state may have changed.
+   * @returns the unsubscribe.
+   */
+  onBusyChange?: (listener: () => void) => () => void
+  /** How often to ask, in milliseconds. */
+  intervalMs?: number
+}
+
+/**
+ * Watch for the agent driving the browser, and reveal the column when it does.
+ *
+ * ## Why it is a class and not a hook
+ *
+ * A `browser_*` tool call happens on the **Host**, and the only place the client
+ * learns of it is a counter. The tab body that would host a hook is not rendered
+ * at all while the column is collapsed, so anything hung on it would be watching
+ * precisely when it matters. This lives beside the plugin instead, alive for
+ * exactly as long as the plugin is.
+ *
+ * ## Why it does nothing while the column is open
+ *
+ * There is nothing to reveal. Asking anyway would spend a request every two
+ * seconds forever, on a column that is already showing whatever the agent did.
+ * The cadence is kept alive — not cancelled — because the column can collapse
+ * again, and a watcher that had torn itself down would never notice.
+ *
+ * ## Why it never throws
+ *
+ * A failed read is a state, not an error: it backs off and asks again. This runs
+ * for the lifetime of the plugin with nobody watching it, so a throw would
+ * surface as an unhandled rejection in someone else's console, or — worse —
+ * would stop the loop silently and leave the feature looking broken.
+ */
+export function createRevealWatcher(options: RevealWatcherOptions): { start: () => void; stop: () => void } {
+  const interval = options.intervalMs ?? REVEAL_POLL_MS
+  let handle: ReturnType<typeof setTimeout> | undefined
+  let stopped = false
+  let failures = 0
+  let seen: number | undefined
+  /**
+   * Whether a reveal has been earned but not yet performed.
+   *
+   * The watermark is advanced at the moment the activity is seen, NOT when the
+   * reveal finally happens: a second tool call during the hold must not queue a
+   * second open, and a user who finishes typing must get exactly one column.
+   */
+  let owed = false
+  let releaseBusy: (() => void) | undefined
+
+  const arm = (delay: number): void => {
+    if (stopped) return
+    if (handle !== undefined) clearTimeout(handle)
+    handle = setTimeout(() => {
+      handle = undefined
+      // Belt and braces around the catch inside `probe`: a timer callback has no
+      // caller to receive a rejection, and one that escapes here would be an
+      // unhandled rejection belonging to no one.
+      void probe().catch(() => arm(REVEAL_BACKOFF_MAX_MS))
+    }, delay)
+  }
+
+  const probe = async (): Promise<void> => {
+    if (stopped) return
+    let reading: RevealReading | undefined
+    try {
+      if (options.isExpanded()) {
+        // The column is already showing; there is nothing to do, but the cadence
+        // continues so a later collapse is noticed without a reload.
+        arm(interval)
+        return
+      }
+      reading = await options.read()
+    } catch {
+      // A read that throws is the same state as one that answers nothing, and
+      // treating it as anything else would leak a rejection into whatever
+      // scheduled this — which is `setTimeout`, so it would surface as an
+      // unhandled rejection in someone else's console rather than here.
+      reading = undefined
+    }
+    if (stopped) return
+    if (reading === undefined) {
+      failures += 1
+      arm(Math.min(interval * 2 ** failures, REVEAL_BACKOFF_MAX_MS))
+      return
+    }
+    failures = 0
+    const seq = reading.seq
+    // Only a *new* counter reveals. The value is repeated on every read until
+    // the agent acts again, and re-revealing a column the user has since closed
+    // by hand would be the watcher overriding a deliberate choice.
+    if (seen === undefined) {
+      // The first read seeds the watermark and reveals nothing: it is the state
+      // the panel found, not something that just happened.
+      seen = seq
+    } else if (seq !== seen) {
+      seen = seq
+      // ...and only when the activity belongs to THIS conversation.
+      //
+      // ## The bug this prevents
+      //
+      // Every panel polls the same counter, so before this every panel revealed on
+      // every conversation's `browser_*` call: a page the agent opened while
+      // working in one chat appeared in the sidebar of whatever other chat the
+      // user had open — and because opening a tab focuses the column, it took the
+      // caret out of the message box the user was typing in.
+      //
+      // Absent attribution reveals, deliberately. An unknown activity may well be
+      // ours, and a watcher that refused to act on missing bookkeeping would make
+      // "the agent opened a page" quietly stop working on any Host that does not
+      // set `exec.agent`. The one case suppressed is a POSITIVE statement that the
+      // activity belongs to a different conversation.
+      const mine = options.sessionId?.()
+      const theirs = reading.sessionId
+      if (mine === undefined || theirs === undefined || mine === theirs) {
+        if (options.enabled()) owed = true
+      }
+    }
+    // A reveal that is due but would interrupt goes out the moment the user is
+    // free, so this tick ends here rather than opening a column under a
+    // half-written prompt. See `busy`.
+    if (owed) {
+      if (options.busy?.() === true) {
+        // Wait for the user rather than for the clock: `onBusyChange` fires on the
+        // focus change that ends their turn, and `arm` below is still running as
+        // the backstop for a shell that cannot report one.
+        watchBusy()
+      } else {
+        owed = false
+        options.open()
+      }
+    }
+    arm(interval)
+  }
+
+  /**
+   * Perform a held reveal as soon as the user stops being busy.
+   *
+   * Subscribed once per hold rather than once per watcher: the subscription is
+   * only meaningful while something is waiting, and a permanent listener on the
+   * document's focus events would be a cost borne for the whole session to answer
+   * a question that is almost always "nothing is pending".
+   */
+  const watchBusy = (): void => {
+    if (releaseBusy !== undefined || stopped) return
+    const release = (): void => {
+      if (stopped || !owed) return
+      // Still busy: a focus event fires for every focus change, including ones
+      // that land back inside the same input. Re-asking is the whole check.
+      if (options.busy?.() === true) return
+      owed = false
+      releaseBusy?.()
+      releaseBusy = undefined
+      options.open()
+    }
+    releaseBusy = options.onBusyChange?.(release)
+    // A shell with no focus events to offer has no way to release early, and the
+    // poll interval is still there: leaving `releaseBusy` undefined makes the next
+    // tick retry the check, which is the slow path rather than a dead end.
+    if (releaseBusy === undefined) return
+  }
+
+  return {
+    start: () => {
+      stopped = false
+      arm(0)
+    },
+    stop: () => {
+      stopped = true
+      if (handle !== undefined) {
+        clearTimeout(handle)
+        handle = undefined
+      }
+      // The hold's subscription outlives the watcher otherwise, and a released
+      // reveal would open a column for a plugin that has been unloaded.
+      releaseBusy?.()
+      releaseBusy = undefined
+      owed = false
+    },
+  }
+}
+
+/**
+ * The dictionary key describing where a successful write landed.
+ *
+ * Three destinations and three different promises, so three different sentences:
+ * telling a user their choice is saved to the DSH profile when it only reached
+ * this browser would be the same lie as the switch that never saved at all, one
+ * step further along.
+ * @param where - the destination the write reported.
+ * @returns the locale key that describes it.
+ */
+function savedKey(where: 'remote' | 'form' | 'local'): SideBrowserKey {
+  if (where === 'remote') return 'panel.autoReveal.savedRemote'
+  return where === 'local' ? 'panel.autoReveal.savedLocal' : 'panel.autoReveal.saved'
+}
+
+/**
+ * The dictionary key naming why a settings write did not land.
+ *
+ * Takes the reason as a plain string rather than the union so the mapping can
+ * be total at runtime: a failure mode added to the type without a sentence here
+ * falls back to the generic one instead of rendering a raw key to a user.
+ * @param reason - the reported failure.
+ * @returns the locale key that explains it.
+ */
+function reasonKey(reason: string): SideBrowserKey {
+  const keys: Record<string, SideBrowserKey> = {
+    'no-form': 'panel.autoReveal.reason.noForm',
+    unavailable: 'panel.autoReveal.reason.unavailable',
+    refused: 'panel.autoReveal.reason.refused',
+    failed: 'panel.autoReveal.reason.failed',
+  }
+  return keys[reason] ?? 'panel.autoReveal.reason.failed'
+}
+
+/**
+ * Read the Host's own settings writer, or undefined when there is none.
+ *
+ * `ctx.remote` is optional and nested: the settings controller may be absent,
+ * and the `settings` face may be absent even when the service is served, so
+ * every level is checked and the result is total. This is what decides whether
+ * a setting the user changes is persisted to the profile document or only kept
+ * in this GUI, so it is read once at apply and never assumed to be there later.
+ *
+ * ## Why the read itself is guarded, and not only the service lookup
+ *
+ * `remote.settings` is a **nested** service, resolved by name rather than by
+ * property, and this shell's context proxy answers an unresolvable one by
+ * **throwing** (`cannot get property "remote.settings" without inject`) instead
+ * of returning `undefined`. A deployment with no settings controller mounted
+ * therefore leaves the name declared and unprovided, and the plain property
+ * read is a live throw — one that would escape `apply` and take the whole web
+ * shell's boot down with it, since a client plugin that throws during apply
+ * fails its entry and the shell refuses to start. That is exactly what happened
+ * here: the missing controller is a normal deployment, not an error.
+ *
+ * So a refusal is treated as "this shell serves no writer" and the caller falls
+ * through to the next destination, which is what every other read in this file
+ * already promises.
+ * @param ctx - the client context.
+ * @returns a writer, or undefined when no shell path is available.
+ */
+function remoteSettingsWriter(ctx: ClientContext | undefined): RemoteSettingsWriter | undefined {
+  try {
+    const remote = optionalService<{ settings?: { update?: RemoteSettingsWriter['update'] } }>(ctx, 'remote')
+    const update = remote?.settings?.update
+    if (typeof update !== 'function') return undefined
+    return { update: (namespace, patch, revision) => update(namespace, patch, revision) }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Whether an address the browser reports counts as "there is already a page".
+ *
+ * `about:blank` is what a fresh tab shows and what Chrome reports before its
+ * first committed navigation, so it is emptiness rather than a destination.
+ */
+export function hasRealPage(url: string | undefined): boolean {
+  const trimmed = (url ?? '').trim()
+  return trimmed !== '' && trimmed !== 'about:blank'
+}
+
+/**
+ * What a tab body should do about navigation the first time it mounts.
+ *
+ * ## The bug this exists to prevent
+ *
+ * The panel used to navigate to `defaultUrl` on mount whenever the navigation
+ * revision was above zero. Revealing the sidebar mounts this body, and the
+ * translation popup reveals the sidebar before it opens its own page — so
+ * pressing 翻译 fired two navigations 60ms apart, and the panel's won. The user
+ * pressed Translate and landed on DeepSeek instead of the translation.
+ *
+ * Auto-reveal, added to make the sidebar *more* useful, was therefore the reason
+ * a page changed under the user. The fix is the obvious one once stated: being
+ * revealed is not being navigated.
+ *
+ * ## The rule
+ *
+ * - **A caller gave an address** (`openTab(kind, { params: { url } })`) — honour
+ *   it. That is the caller asking for a page, and second-guessing it would break
+ *   the documented behaviour.
+ * - **Nobody gave an address** — fill the browser only if it is genuinely empty.
+ *   Asking `/state` rather than guessing is the whole point: a guess is what
+ *   turned a reveal into a hijack.
+ *
+ * ## Why a failed read navigates nothing
+ *
+ * A `/state` that fails is not evidence of an empty browser; it is evidence of
+ * not knowing. Navigating on "I could not check" is the same bug wearing a
+ * different hat, so an unreadable state leaves the page alone.
+ *
+ * @param options - the address the open carried, the revision, and the browser's
+ *   current URL as an empty string when it could not be read.
+ * @returns whether a navigation should be issued.
+ */
+export function shouldNavigateOnMount(options: {
+  /** The address the open carried, or undefined when it carried none. */
+  requestedUrl: string | undefined
+  /** The browser's current URL, or undefined when `/state` could not answer. */
+  currentUrl: string | undefined
+}): boolean {
+  if (options.requestedUrl !== undefined && options.requestedUrl !== '') return true
+  // Unreadable state is not an empty browser.
+  if (options.currentUrl === undefined) return false
+  return !hasRealPage(options.currentUrl)
+}
+
+/**
+ * Read the browser's current URL, treating any failure as "unknown".
+ *
+ * @param api - the route client.
+ * @returns the URL, or undefined when the host could not be asked.
+ */
+async function readCurrentUrl(api: SideBrowserApi): Promise<string | undefined> {
+  const result = await api.state().catch(() => undefined)
+  if (result === undefined || !result.ok) return undefined
+  return result.value.url
+}
+
+/**
+ * The left-sidebar footer row: the open button, and the switch beside it that
+ * says whether the column should reveal itself.
+ *
+ * The switch reads the live settings through the shared subscription rather than
+ * capturing a value at apply time: a switch that showed a stale answer would be
+ * worse than no switch, because the user would turn it back and see nothing
+ * happen.
+ *
+ * @param props - the rail's own props; `wide` is false in the 56px rail, where
+ *   there is room for the glyph and nothing else.
+ * @returns the row.
+ *
+ * Exported for its own tests: the switch's contract is that its click stops
+ * where the button's does not, and that cannot be asserted through the slot
+ * framework without standing up the whole rail.
+ */
+export function SideBrowserFooterButton(props: { wide?: boolean }): React.ReactElement {
+  const settings = useLiveSettings()
+  const wide = props.wide !== false
+  // What the last write did. Held rather than thrown away because a switch that
+  // silently does nothing is what shipped the first time: the user clicked,
+  // nothing moved, and nothing anywhere said why.
+  const [note, setNote] = useState<{ tone: 'ok' | 'bad'; text: string } | undefined>(undefined)
+  const noteTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => () => {
+    if (noteTimerRef.current !== undefined) clearTimeout(noteTimerRef.current)
+  }, [])
+
+  const flash = useCallback((tone: 'ok' | 'bad', text: string): void => {
+    if (noteTimerRef.current !== undefined) clearTimeout(noteTimerRef.current)
+    setNote({ tone, text })
+    noteTimerRef.current = setTimeout(() => {
+      noteTimerRef.current = undefined
+      setNote(undefined)
+    }, 4_000)
+  }, [])
+
+  const toggle = (
     <button
       type="button"
-      className={css.textButton}
-      onClick={openSideBrowserTab}
+      role="switch"
+      aria-checked={settings.autoReveal}
+      aria-label={t('panel.autoReveal.label')}
+      title={t('panel.autoReveal.hint')}
+      className={css.footerToggle}
+      data-on={settings.autoReveal ? 'true' : 'false'}
+      onPointerDown={event => {
+        // The switch and the button are one row and one pointer target. Without
+        // this, a user turning auto-reveal *off* — the exact person who cares
+        // most about the sidebar staying put — would have the column thrown open
+        // by the very click meant to stop that.
+        event.stopPropagation()
+      }}
+      onClick={event => {
+        event.stopPropagation()
+        void writeSetting('autoReveal', !settings.autoReveal).then(result => {
+          // The switch only moves when something is genuinely stored, so what
+          // is on screen is always what a reload will show.
+          if (result.ok) {
+            flash('ok', t(savedKey(result.where)))
+            return
+          }
+          flash('bad', t('panel.autoReveal.failed', { reason: t(reasonKey(result.reason)) }))
+        })      }}
     >
-      {t('panel.title')}
+      {wide ? t('panel.autoReveal.short') : '⤢'}
     </button>
+  )
+  return (
+    <div className={css.footerRow}>
+      <button
+        type="button"
+        className={css.textButton}
+        onClick={openSideBrowserTab}
+      >
+        {t('panel.title')}
+      </button>
+      {toggle}
+      {note !== undefined && <span className={css.footerNote} data-tone={note.tone}>{note.text}</span>}
+    </div>
   )
 }
 
@@ -466,22 +1064,23 @@ function SideBrowserTabMenuItem(props: Record<string, unknown>): React.ReactElem
 /**
  * Profile entry ids this package's row carries, most likely first.
  *
- * A standalone install's patch row is `ui-sidebrowser` (see
- * `cordis.patch.yml`); the bare namespace is the last resort for a Host whose
- * descriptor is keyed by the namespace itself.
+ * Re-exported from `settings-card.tsx`, which now owns the list: a durable
+ * write derives its namespace from the first entry, and a write that named a
+ * different id than the registration would land in the wrong profile document
+ * with nothing at runtime to say so.
  */
-export const SETTINGS_ENTRY_IDS = [ 'ui-sidebrowser', SETTINGS_NAMESPACE ]
+export { SETTINGS_ENTRY_IDS }
 
 /**
  * The settings every surface currently sees.
  *
- * Exposed for tests that assert the Host's values actually reach the browser
- * half; production code reads {@link settingsFeed} directly.
- * @returns the effective settings.
+ * Re-exported from `settings-card.tsx`, where the feed now lives, so this
+ * module stays the one place a caller imports the plugin's surfaces from — and
+ * so the tests that assert the Host's values reach the browser half keep
+ * working against an unchanged import.
+ * @returns the stored settings.
  */
-export function readCurrentSettings(): SideBrowserSettings {
-  return settingsFeed.read()
-}
+export { readCurrentSettings }
 
 /**
  * Register this plugin's dictionaries.
@@ -533,6 +1132,11 @@ export function apply(ctx: ClientContext): void {
 
   clientContext = ctx
 
+  // The popup's two page-backed actions reveal the column through this, rather
+  // than importing the open function from this module — which would be a cycle
+  // between the file that renders the popup and the file that renders its host.
+  setRevealHandler(openSideBrowserTab)
+
   // Copy first: every surface below renders through `t`, and a first render
   // before the dictionaries exist would show raw keys to the user.
   ctx.effect(() => registerDictionaries(ctx) ?? (() => {}), 'sidebrowser: dictionaries')
@@ -552,7 +1156,15 @@ export function apply(ctx: ClientContext): void {
   // becomes the feed. When a form IS served, it stays authoritative for editing
   // and the config read only refreshes it.
   const formAvailable = settingsForm.getSnapshot().status !== 'unavailable'
-  settingsFeed = formAvailable ? createSettingsSubscription(settingsForm) : hostSettingsFeed
+  // Read and write are bound together, so no surface can render a toggle from
+  // one source and save it to another. The Host's own settings writer comes
+  // first when it exists: it is the only path that persists to the profile
+  // document, so a change made here follows the user to another machine.
+  bindSettingsFace(
+    formAvailable ? createSettingsSubscription(settingsForm) : hostSettingsFeed,
+    settingsForm,
+    remoteSettingsWriter(ctx),
+  )
   const routes = api
   if (routes !== undefined) {
     void loadHostSettings(routes)
@@ -612,6 +1224,9 @@ export function apply(ctx: ClientContext): void {
     }, SideBrowserTabMenuItem)), 'sidebrowser: tab menu item')
 
     // --- The discoverable trigger ----------------------------------------
+    // One row carrying both the open button and the auto-reveal switch, because
+    // the switch modifies what the button beside it does and splitting them
+    // across two rail entries would make that relationship a guess.
     ctx.effect(() => slots.inject('sidebar.footer.action', () => slots.register({
       name: 'sidebar.footer.action',
       id: 'sidebrowser-open',
@@ -641,7 +1256,8 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => () => {
     // Release the module-scoped references so a rebuilt bundle in the same page
     // does not read a form belonging to a dead fiber.
-    settingsFeed = { read: () => ({}), subscribe: () => () => {} }
+    releaseSettingsFace()
+    setRevealHandler(undefined)
     clientContext = undefined
   }, 'sidebrowser: module state')
 
@@ -655,20 +1271,20 @@ export function apply(ctx: ClientContext): void {
   document.body.appendChild(host)
   const root = createRoot(host)
   const renderPopup = (): void => {
-    const current = settingsFeed.read()
+    const current = readEffectiveSettings()
     root.render(
       <SelectionHost
-        enabled={current.selectionPopup ?? DEFAULT_SETTINGS.selectionPopup}
+        enabled={current.selectionPopup}
         api={api}
         engine={engineFor(current.translationEngine)}
-        targetLanguage={current.targetLanguage ?? DEFAULT_SETTINGS.targetLanguage}
+        targetLanguage={current.targetLanguage}
         answerTimeoutMs={ANSWER_TIMEOUT_MS}
       />,
     )
   }
   renderPopup()
   ctx.effect(() => {
-    const unsubscribe = settingsFeed.subscribe(renderPopup)
+    const unsubscribe = subscribeSettings(renderPopup)
     return () => {
       unsubscribe()
       // Unmount before removing the host node: React refuses to unmount from a
@@ -678,6 +1294,34 @@ export function apply(ctx: ClientContext): void {
       host.remove()
     }
   }, 'sidebrowser: selection popup')
+
+  // --- Revealing the column on its own --------------------------------------
+  // Lives here, beside the plugin, rather than on a component: the tab body is
+  // not rendered at all while the column is collapsed, so a watcher hung on it
+  // would be watching exactly when it matters least.
+  ctx.effect(() => {
+    const right = optionalService<SidebarRightFace>(ctx, 'sidebarRight')
+    const watcher = createRevealWatcher({
+      read: readRevealSeq,
+      isExpanded: () => right?.isExpanded() === true,
+      enabled: () => readEffectiveSettings().autoReveal,
+      open: openSideBrowserTab,
+      // Which conversation the column is showing.
+      //
+      // `sidebarRight.mounted` is the Session on screen, and it is the right
+      // answer rather than the tab record's own session: the question is "is the
+      // activity the agent just did visible HERE", and "here" is whatever
+      // conversation the user is looking at. Read live rather than captured, so a
+      // user who switches conversations between two polls is judged against where
+      // they are, not where they were.
+      sessionId: () => readMountedSession(right),
+      // And do not take the caret out of a prompt the user is writing.
+      busy: userIsTyping,
+      onBusyChange: onUserFocusChange,
+    })
+    watcher.start()
+    return () => { watcher.stop() }
+  }, 'sidebrowser: reveal watcher')
 }
 
 export { SideBrowserSettingsCard }

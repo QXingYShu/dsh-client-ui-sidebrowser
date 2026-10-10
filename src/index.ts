@@ -24,9 +24,11 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 import { BrowserDriver } from './browser/driver.ts'
+import { ScreencastBridge } from './browser/screencast-bridge.ts'
 import { ScreenshotStream } from './browser/screenshot-stream.ts'
 import { makeSidebrowserRoutes } from './host/routes.ts'
 import { buildSidebrowserTools } from './host/agent-tools.ts'
+import { createLiveGateway, setLiveScreencastSource } from './host/live-gateway.ts'
 
 /**
  * Services this row needs.
@@ -88,6 +90,20 @@ export interface Config {
   agentTools?: Volatile<boolean>
   /** URL the sidebar opens on a fresh tab. Must be http(s); empty means the shipped default. */
   defaultUrl?: Volatile<string>
+  /**
+   * Whether the sidebar reveals itself when the agent touches the browser.
+   *
+   * ON by default, because this is the behaviour people describe as missing: the
+   * model opens DeepSeek, searches something, or types a query, and all of it
+   * happens invisibly while the user is reading the conversation — with nothing
+   * on screen saying that anything happened at all. The panel polls `/reveal`
+   * while it is collapsed and opens itself when the count moves.
+   *
+   * Turn it off for anyone who finds a sidebar opening mid-sentence disruptive,
+   * or who drives the browser from the agent deliberately and does not want the
+   * view pulled back from the conversation.
+   */
+  autoReveal?: Volatile<boolean>
   /**
    * Extra quick-launch shortcuts, one `name url` per line.
    *
@@ -151,6 +167,7 @@ export const Config = z.object({
   selectionPopup: z.boolean().default(true).volatile(),
   agentTools: z.boolean().default(true).volatile(),
   defaultUrl: z.string().default('https://chat.deepseek.com/').volatile(),
+  autoReveal: z.boolean().default(true).volatile(),
   shortcuts: z.string().default('').volatile(),
   targetLanguage: z.string().default('zh-Hans').volatile(),
   translationEngine: z.string().default('auto').volatile(),
@@ -287,6 +304,41 @@ function applyImpl(ctx: Context, config?: Config): void {
     onError: () => undefined,
   })
 
+  /**
+   * The interactive live view's transport.
+   *
+   * Independent of `stream` on purpose: `/api/sidebrowser/frame` stays exactly
+   * what it was — a polled, change-detected photograph that any client can read
+   * — while this socket adds the two things a photograph cannot do, carry a
+   * pointer to the page and receive Chrome's own screencast as it paints. Both
+   * halves share one driver, so a page the agent opened is the page the user is
+   * clicking.
+   *
+   * The gateway has no screencast source until one is attached (see the note
+   * beside the effect below), so constructing it launches nothing: the source
+   * starts when the first viewer connects and stops when the last one leaves.
+   */
+  const liveGateway = createLiveGateway({ driver })
+
+  // The screencast source the gateway pulls frames from. Constructing it starts
+  // nothing: like the driver, it does no work until the first viewer connects,
+  // so mounting the plugin still never launches Chrome on its own.
+  //
+  // JPEG quality buys clarity here, not frame rate: measured on a dense dark
+  // text page, q=60 / 85 / 95 came out at 245 / 399 / 620 kB per frame with the
+  // frame rate identical in all three, because the rate is set by how fast Chrome
+  // paints rather than by the encoder. The panel is the only consumer of those
+  // bytes and it shows them at device resolution, so the cheap-looking saving was
+  // spending crispness for nothing.
+  //
+  // The value lives in the bridge's clamp as well: it refuses anything below 85,
+  // so this literal cannot be lowered into the blurry range by accident.
+  // The reference is kept, not merely handed over: the panel has to be able to
+  // explain a blank panel. Matching the Host's device scale factor can relaunch
+  // Chrome, and a user watching an empty rectangle cannot tell that from a crash.
+  const screencast = new ScreencastBridge(driver, { quality: 85 })
+  setLiveScreencastSource(screencast)
+
   // Agent tools share the driver with the sidebar, so a page the user opened is
   // a page the agent reads. Registration is deferred to the effect below and
   // released with it.
@@ -319,6 +371,10 @@ const settingsSnapshot = (): Record<string, unknown> => ({
   selectionPopup: readConfigField(config?.selectionPopup, true),
   agentTools: agentToolsEnabled(),
   defaultUrl: readConfigField(config?.defaultUrl, 'https://chat.deepseek.com/'),
+  // Read at use time like every other setting, and shipped to the client so the
+  // panel knows whether to poll `/reveal` at all — a user who turned it off
+  // should not pay for a poll that will never change anything.
+  autoReveal: readConfigField(config?.autoReveal, true),
   captureIntervalMs: readConfigField(config?.captureIntervalMs, 2_000),
   targetLanguage: readConfigField(config?.targetLanguage, 'zh-Hans'),
   translationEngine: readConfigField(config?.translationEngine, 'auto'),
@@ -333,7 +389,28 @@ const settingsSnapshot = (): Record<string, unknown> => ({
   ctx.effect(() => {
     const disposers: Array<() => void> = []
     try {
-      for (const route of makeSidebrowserRoutes(driver, stream, settingsSnapshot)) disposers.push(ctx.webServer.register(route))
+      for (const route of makeSidebrowserRoutes(driver, stream, settingsSnapshot, screencast)) disposers.push(ctx.webServer.register(route))
+      // The live view's fetch transport: one long-poll, one input, one viewport.
+      //
+      // These exist because a DSH *desktop* application serves its UI from
+      // `dsh-app://app/`, where a WebSocket cannot even be constructed, and whose
+      // upgrade handshake would carry an `Origin` the trust fence refuses by
+      // design. `fetch` is the only channel that shell has ever been shown to
+      // forward, and it is the one every route in this plugin already uses. Same
+      // fence, same frame bytes, same input dispatcher as the socket beside them.
+      for (const route of liveGateway.httpRoutes) disposers.push(ctx.webServer.register(route))
+      // The live view's WebSocket. It rides the same Host lifetime as the routes
+      // above — registered here so unloading the row closes every viewer socket
+      // and stops the screencast — and it runs behind the same trust fence, since
+      // the socket can read the screen and type into the user's logged-in pages.
+      //
+      // Optional-call is deliberate, and it is the same reasoning as `inject`
+      // below: the live view is an enhancement layered on a plugin whose real
+      // product is the HTTP surface and the agent tools. A deployment whose
+      // webserver cannot take an upgrade route must still mount every HTTP route
+      // rather than lose them to one call the sidebar does not need to poll.
+      const unregisterUpgrade = ctx.webServer.registerUpgrade?.(liveGateway.route)
+      if (unregisterUpgrade !== undefined) disposers.push(unregisterUpgrade)
       setToolsEnabled(agentToolsEnabled())
       // The capture timer only runs while the row is mounted. It is started here
       // (not at apply time) so a disabled row costs nothing, and it never
@@ -358,6 +435,7 @@ const settingsSnapshot = (): Record<string, unknown> => ({
       // cleanup will never run.
       setToolsEnabled(false)
       for (const dispose of disposers) dispose()
+      liveGateway.dispose()
       stream.dispose()
       void driver.dispose()
       throw error
@@ -382,9 +460,12 @@ const settingsSnapshot = (): Record<string, unknown> => ({
 
     return () => {
       setToolsEnabled(false)
+      // The upgrade route is unregistered first, so nothing new can arrive while
+      // the gateway is closing the sockets that already came through it.
       for (const dispose of disposers.splice(0)) dispose()
+      liveGateway.dispose()
       stream.dispose()
       void driver.dispose()
     }
-  }, 'sidebrowser: chrome driver, control routes, and agent tools')
+  }, 'sidebrowser: chrome driver, control routes, live socket, and agent tools')
 }

@@ -20,12 +20,12 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
-import { access, mkdir, readdir, stat, writeFile, unlink } from 'node:fs/promises'
+import { access, mkdir, readFile, readdir, stat, writeFile, unlink } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { CdpClient, CdpError } from './cdp-client.ts'
+import { CdpClient, CdpError, type CdpEvent } from './cdp-client.ts'
 
 /**
  * Chrome/Edge executable locations probed in order when none is configured.
@@ -138,6 +138,47 @@ export interface BrowserDriverOptions {
   headless?: boolean
   /** Extra flags appended verbatim to the launch command line. */
   extraArgs?: readonly string[]
+  /**
+   * Also select a tab the PAGE opens by itself (`window.open`, `target=_blank`,
+   * a link that spawns one) **when the user is the one who asked for it**.
+   *
+   * A tab the page opens is adopted either way; this decides only whether the
+   * live view follows it. On by default, because a click that opens a tab showing
+   * nothing is a bug the user reports as "the click did nothing".
+   *
+   * "By itself" is the operative phrase, and it is why this is not simply
+   * "select every new tab". The distinction the user needs is between two events
+   * that are identical on the wire:
+   *
+   * - a **user gesture** — they clicked a link with `target=_blank`, or a page
+   *   script opened a window in response to their click. They asked to go there,
+   *   so the view must follow.
+   * - a page acting **on its own** — a script opening a popup on a timer, an ad
+   *   spawning a window, or CDP injecting one. Nothing was asked for, and taking
+   *   the picture away from what the user is reading is the reported
+   *   "我随便改一个标签页,所有的页面就会跟着改".
+   *
+   * The two are told apart by recency of real input (see
+   * {@link BrowserDriver.noteUserInput}): a new tab arriving just after a
+   * synthesized click or keystroke is one the user caused, and one arriving out of
+   * a quiet page is not. That is a judgement rather than a fact — the wire carries
+   * no "this was a gesture" bit — so it is deliberately generous about the window
+   * and merely errs toward following the user's click.
+   *
+   * A caller that wants tabs adopted without the selection ever moving — a driver
+   * following an additional window in parallel with a person — turns this off, and
+   * then only an explicit `selectTab` moves the selection. `open()` is unaffected
+   * either way: a tab the driver itself was asked to create is always selected.
+   */
+  autoSelectNewTabs?: boolean
+  /**
+   * Device pixel ratio Chrome renders at, applied as `--force-device-scale-factor`.
+   *
+   * Prefer {@link BrowserDriver.setDeviceScaleFactor}: the live view only learns
+   * the panel's ratio when a sidebar connects, which is normally after the
+   * browser has already launched.
+   */
+  deviceScaleFactor?: number
 }
 
 /** One tab the driver is tracking. */
@@ -200,6 +241,182 @@ export interface ExtractTextOptions {
   maxChars?: number
   /** Also return a compact heading/link/field inventory. */
   includeInventory?: boolean
+  /**
+   * Keep the END of the page rather than the beginning when the cap bites.
+   *
+   * For a chat or a log, the newest content is at the bottom and is what the
+   * caller is actually asking about: the panel's send verification looks for the
+   * message it just inserted, and the DeepSeek bridge looks for the newest turn.
+   * Taking the head there silently answers about the wrong part of the page.
+   */
+  fromEnd?: boolean
+}
+
+/** Options for {@link BrowserDriver.startScreencast}. */
+export interface ScreencastOptions {
+  /** Encoder to use; JPEG by default because a pushed frame is a picture, not a document. */
+  format?: 'jpeg' | 'png'
+  /** JPEG quality, 0-100; ignored by Chrome for PNG. */
+  quality?: number
+  /** Largest frame width Chrome may produce, in pixels. */
+  maxWidth?: number
+  /** Largest frame height Chrome may produce, in pixels. */
+  maxHeight?: number
+  /** Push only every Nth frame; 1 pushes every frame. */
+  everyNthFrame?: number
+}
+
+/**
+ * One frame Chrome pushed, as handed to a {@link ScreencastFrameListener}.
+ *
+ * `metadata` is Chrome's own report of the page's current size, and it is the
+ * only trustworthy width/height a pushed frame carries: the encoded bytes say
+ * nothing about their dimensions without decoding them, and re-encoding or
+ * resizing to learn them would cost more than the screencast saves.
+ */
+export interface ScreencastFrameEvent {
+  /** Base64 image data with no `data:` prefix. */
+  data: string
+  /**
+   * Chrome's own numeric frame id, which every acknowledgement must echo.
+   *
+   * This is NOT a CDP session id: flat-mode session ids are strings and live on
+   * the event envelope, while this number identifies the frame within the
+   * screencast of one page.
+   */
+  sessionId: number
+  /**
+   * The page geometry at the moment the frame was produced.
+   *
+   * These are CSS pixels and they are `window.innerWidth`/`innerHeight`, NOT the
+   * layout viewport. Measured on a page with a scrollbar under an emulated 542px
+   * viewport: the frame came back 813x1224 device pixels — 542x816 CSS, exactly
+   * `innerWidth` — while `cssLayoutViewport.clientWidth` was 526. The difference
+   * is the scrollbar gutter, so the right edge of the picture is the scrollbar
+   * and a click there lands on the scrollbar rather than on the page.
+   */
+  metadata: {
+    /** `window.innerWidth` in CSS pixels, scrollbar included. */
+    deviceWidth?: number
+    /** `window.innerHeight` in CSS pixels, scrollbar included. */
+    deviceHeight?: number
+    /** Page scale factor (pinch-zoom level). */
+    pageScaleFactor?: number
+    /** Vertical offset of the visual viewport within the layout viewport. */
+    offsetTop?: number
+  }
+}
+
+/**
+ * What the page thinks its own geometry is, measured rather than inferred.
+ *
+ * Carried with every frame so a client can do two things a frame's own dimensions
+ * cannot support on their own: map a click onto the page's coordinate space (which
+ * is the layout viewport, narrower than the picture by the scrollbar), and learn
+ * that a page is wider than it is being shown (a phone site at 960px in a 526px
+ * layout viewport).
+ */
+export interface PageViewportFacts {
+  /** `cssLayoutViewport.clientWidth`: the width the page lays out in, scrollbar excluded. */
+  layoutWidth: number
+  /** `cssLayoutViewport.clientHeight`: likewise for height. */
+  layoutHeight: number
+  /** `document.documentElement.clientWidth`: the layout width less its own scrollbar. */
+  clientWidth: number
+  /** `document.documentElement.scrollWidth`: how wide the page wants to be. */
+  contentWidth: number
+}
+
+/**
+ * Receives every pushed screencast frame, tagged with the tab it belongs to.
+ *
+ * The tab id is passed alongside the frame rather than baked into it so one
+ * listener serves every tab; the driver holds exactly one screencast at a time,
+ * but a caller that restarts one on a tab switch must not have to re-subscribe.
+ */
+export type ScreencastFrameListener = (event: ScreencastFrameEvent, tabId: string) => void
+
+/** Parameters for {@link BrowserDriver.dispatchMouse}, mirroring `Input.dispatchMouseEvent`. */
+export interface MouseDispatchParams {
+  /** Which phase of the gesture this event represents. */
+  type: 'mouseMoved' | 'mousePressed' | 'mouseReleased' | 'mouseWheel'
+  /** Viewport x coordinate, in CSS pixels. */
+  x: number
+  /** Viewport y coordinate, in CSS pixels. */
+  y: number
+  /** Button involved; `none` for plain movement. */
+  button?: 'none' | 'left' | 'middle' | 'right'
+  /** Bitmask of buttons currently held (1 left, 2 right, 4 middle). */
+  buttons?: number
+  /** Click count for press/release pairs; drives double- and triple-click. */
+  clickCount?: number
+  /** Horizontal wheel delta, for `mouseWheel`. */
+  deltaX?: number
+  /** Vertical wheel delta, for `mouseWheel`. */
+  deltaY?: number
+  /** CDP modifier bitmask (Alt/Ctrl/Meta/Shift). */
+  modifiers?: number
+}
+
+/** Parameters for {@link BrowserDriver.dispatchKey}, mirroring `Input.dispatchKeyEvent`. */
+export interface KeyDispatchParams {
+  /** Which phase of the keystroke this event represents. */
+  type: 'keyDown' | 'keyUp' | 'char'
+  /** The `KeyboardEvent.key` value. */
+  key: string
+  /** The `KeyboardEvent.code` value; derived from `key` when omitted. */
+  code?: string
+  /** Text the key inserts; used by the `char` type. */
+  text?: string
+  /** Windows virtual key code; derived from `key` when omitted. */
+  windowsVirtualKeyCode?: number
+  /** Native virtual key code; derived from `key` when omitted. */
+  nativeVirtualKeyCode?: number
+  /** CDP modifier bitmask (Alt/Ctrl/Meta/Shift). */
+  modifiers?: number
+  /**
+   * Editing commands to perform with this key event, as CDP names them.
+   *
+   * Measured against real Chrome: `paste` on a keyDown raises a paste event in
+   * the page carrying the real clipboard contents, and `selectAll`, `copy` and
+   * `cut` all work. They are NOT needed for the shortcuts a keyboard already
+   * expresses — Ctrl+A/C/V fire the same commands — but they are the only way to
+   * reach an editing command without a modifier key, which is the state an IME
+   * client is often in.
+   */
+  commands?: readonly EditingCommand[]
+}
+
+/**
+ * Editing commands CDP accepts on `Input.dispatchKeyEvent`.
+ *
+ * A union rather than `string[]` because these go straight to the protocol: an
+ * unrecognised value is a rejected command, and a client typo would otherwise
+ * cost a round trip per keystroke.
+ */
+export type EditingCommand = 'selectAll' | 'copy' | 'paste' | 'cut' | 'undo' | 'redo'
+
+/**
+ * What an input method is doing right now.
+ *
+ * Three states, because that is what an IME actually does and no fewer: the user
+ * is part-way through choosing a character, has chosen one, or has abandoned the
+ * choice. Modelled as an explicit action rather than inferred from the text,
+ * because "empty text" is genuinely ambiguous - it is both "end the composition"
+ * and "the user cleared it" - and guessing wrong loses the user's characters.
+ */
+export type CompositionAction = 'update' | 'commit' | 'cancel'
+
+/** Parameters for {@link BrowserDriver.setComposition}. */
+export interface CompositionParams {
+  /** Whether this updates the composition, commits it, or abandons it. */
+  action: CompositionAction
+  /** The text being composed (update), or the text chosen (commit); ignored when cancelling. */
+  text?: string
+  /** Caret offset within the composed text; defaults to the end of it. */
+  selectionStart?: number
+  /** Caret end offset within the composed text; defaults to `selectionStart`. */
+  selectionEnd?: number
 }
 
 /** A failure the caller can present to a user without leaking a stack trace. */
@@ -244,8 +461,249 @@ function isStaleContextError(error: unknown): boolean {
 /** Hard ceiling on extracted characters regardless of the requested cap. */
 const MAX_TEXT_CEILING = 200_000
 
+/**
+ * Bounds for a device-metrics override.
+ *
+ * A viewport override comes from the sidebar's panel size, which is neither
+ * trusted input nor fully under the plugin's control (a window dragged to a
+ * sliver, a Retina panel reporting a fractional scale). Chrome happily accepts
+ * absurd values and then renders an unusable page — or silently refuses — so the
+ * plugin clamps once, here, and every caller of `setDeviceMetrics` gets the same
+ * band: large enough for a real desktop page, small enough that a pushed frame
+ * stays inside the CDP client's per-message budget.
+ */
+const MIN_DEVICE_DIMENSION = 200
+
+/** Upper bound on an overridden viewport edge, in CSS pixels. */
+const MAX_DEVICE_DIMENSION = 4000
+
+/** Lower bound on the device pixel ratio; below 1 the page renders blurrier than the display. */
+const MIN_DEVICE_SCALE = 1
+
+/** Upper bound on the device pixel ratio; beyond 3 a frame costs 9x the pixels for no visible gain. */
+const MAX_DEVICE_SCALE = 3
+
+/**
+ * Upper bound on a screencast frame's edge, in device pixels.
+ *
+ * A safety net for pathological input, not a cost control, because a cost
+ * control here is self-defeating: measured on this plugin's Chrome, a 2000x2500
+ * CSS page at 2x wants a 4000x5000 frame, and capping it at 4000 produced
+ * 3200x4000 — a frame smaller than the panel's own device size, which is both a
+ * soft picture and a frame the client can no longer map clicks against. Chrome's
+ * own ceiling is higher still (a 4000x4000 page at 3x yields 6000x8000, not the
+ * 12000x12000 asked for), so it is left to be the thing that clamps first:
+ * 8192 covers every real display, 8K at 4x included.
+ */
+const MAX_FRAME_EDGE_PX = 8192
+
+/** Scale used when the caller asks for none, and when the one it asks for is not a number. */
+const DEFAULT_DEVICE_SCALE = 1
+
+/** Width used when the requested one is not a number. */
+const DEFAULT_DEVICE_WIDTH = 1280
+
+/** Height used when the requested one is not a number. */
+const DEFAULT_DEVICE_HEIGHT = 800
+
+/**
+ * How long after real input a newly adopted tab still counts as user-caused.
+ *
+ * Generous on purpose, because the two errors are not symmetric. A tab opened by
+ * the user's click that does NOT follow them is the bug they report as "the click
+ * did nothing", and it is certain and immediate. A tab the page opened on its own
+ * within this window of unrelated input merely keeps the old behaviour — the view
+ * moves to a page the user did not ask for, which is annoying but recoverable and
+ * rare. So the window is set wide enough to cover a slow page: a click, a scripted
+ * window.open behind a request, and the frame the target appears on can easily be
+ * a second apart.
+ */
+const USER_GESTURE_WINDOW_MS = 2_500
+
+/**
+ * Keys whose press is not a request for anything.
+ *
+ * Holding Ctrl or Shift is how a user modifies OTHER input, so it is stamped when
+ * that other input arrives. Stamping the modifier itself would keep the gesture
+ * window warm for as long as a key is held down, which is the difference between
+ * "the user just asked for something" and "the user is resting a finger on Ctrl".
+ */
+const MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'CapsLock', 'AltGraph'])
+
+/**
+ * Clamp one viewport edge into the band Chrome renders sensibly in.
+ * @param value - the requested edge, in CSS pixels.
+ * @param fallback - the value to use when the request is not a finite number.
+ * @returns the clamped, rounded edge.
+ */
+function clampDeviceDimension(value: number, fallback: number): number {
+  // A non-finite request (NaN from a divide-by-zero panel size, Infinity from a
+  // detached layout) is not "a very large viewport", it is a broken measurement,
+  // so it falls back instead of propagating into the Emulation command.
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(Math.max(Math.round(value), MIN_DEVICE_DIMENSION), MAX_DEVICE_DIMENSION)
+}
+
+/**
+ * Clamp a requested device pixel ratio into the band the live view accepts.
+ * @param value - the requested ratio, when the caller gave one.
+ * @returns the clamped ratio.
+ */
+function clampDeviceScale(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return DEFAULT_DEVICE_SCALE
+  return Math.min(Math.max(value, MIN_DEVICE_SCALE), MAX_DEVICE_SCALE)
+}
+
+/**
+ * Normalise a requested viewport into the shape {@link BrowserDriver.setDeviceMetrics} sends.
+ *
+ * Exported so every caller clamps to the same band: the live view applies a
+ * viewport override from a client message, and a second, differently-bounded
+ * clamp in the layer above would be one more place for the two to disagree.
+ * @param size - the requested viewport, possibly with unusable fields.
+ * @returns a finite width, height and device pixel ratio inside the accepted band.
+ */
+export function clampViewportSize(size: { width: number, height: number, deviceScaleFactor?: number }): { width: number, height: number, deviceScaleFactor: number } {
+  return {
+    width: clampDeviceDimension(size.width, DEFAULT_DEVICE_WIDTH),
+    height: clampDeviceDimension(size.height, DEFAULT_DEVICE_HEIGHT),
+    deviceScaleFactor: clampDeviceScale(size.deviceScaleFactor),
+  }
+}
+
+/**
+ * Build the `Page.startScreencast` parameters, dropping what Chrome would reject.
+ *
+ * Unusable fields are omitted rather than sent as `null`/`undefined`: a rejected
+ * `quality` aborts the whole command, which would leave the live view with no
+ * frames at all for a setting the user probably never touched.
+ * @param options - the caller's screencast options.
+ * @returns the CDP parameter object.
+ */
+function screencastParams(options: ScreencastOptions, floor?: { width: number, height: number }): Record<string, unknown> {
+  const cap = (requested: number | undefined, required: number | undefined): number | undefined => {
+    if (typeof requested !== 'number' || !Number.isFinite(requested)) return required
+    if (required === undefined) return requested
+    return Math.max(requested, required)
+  }
+  const width = cap(options.maxWidth, floor?.width)
+  const height = cap(options.maxHeight, floor?.height)
+  return {
+    format: options.format ?? 'jpeg',
+    ...(typeof options.quality === 'number' && Number.isFinite(options.quality) ? { quality: options.quality } : {}),
+    ...(width === undefined ? {} : { maxWidth: Math.round(width) }),
+    ...(height === undefined ? {} : { maxHeight: Math.round(height) }),
+    ...(typeof options.everyNthFrame === 'number' && Number.isFinite(options.everyNthFrame) ? { everyNthFrame: Math.round(options.everyNthFrame) } : {}),
+  }
+}
+
+/**
+ * The frame size floor one session's screencast must respect, in device pixels.
+ *
+ * A screencast frame is the emulated page's CSS viewport scaled by the ratio
+ * Chrome renders its surface at, NOT by the `deviceScaleFactor` sent to the
+ * emulation (measured: that field alone leaves frames at CSS size). A cap below
+ * this floor is not a cost saving, it is a downsample: Chrome silently encodes
+ * the page smaller and the client enlarges it again, which is precisely the
+ * reported blur.
+ * @param emulated - the emulated viewport in CSS pixels, when one is in force.
+ * @param scale - the ratio Chrome is rendering its surface at.
+ * @returns the smallest caps that still carry the page's full detail, or undefined when the page is not emulated.
+ */
+function screencastSizeFloor(emulated: { width: number, height: number } | undefined, scale: number): { width: number, height: number } | undefined {
+  if (emulated === undefined) return undefined
+  return {
+    width: Math.min(Math.round(emulated.width * scale), MAX_FRAME_EDGE_PX),
+    height: Math.min(Math.round(emulated.height * scale), MAX_FRAME_EDGE_PX),
+  }
+}
+
+/**
+ * Narrow the `metadata` object a screencast frame carries.
+ *
+ * Chrome sends numbers, but a plugin-facing type that promises them must not
+ * hand a caller a `NaN` it will divide by: unusable fields are dropped so the
+ * listener's own fallbacks take over.
+ * @param raw - the event's `metadata` value.
+ * @returns the metadata with only finite numeric fields.
+ */
+function readScreencastMetadata(raw: unknown): ScreencastFrameEvent['metadata'] {
+  if (typeof raw !== 'object' || raw === null) return {}
+  const source = raw as { deviceWidth?: unknown, deviceHeight?: unknown, pageScaleFactor?: unknown, offsetTop?: unknown }
+  const finite = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
+  const deviceWidth = finite(source.deviceWidth)
+  const deviceHeight = finite(source.deviceHeight)
+  const pageScaleFactor = finite(source.pageScaleFactor)
+  const offsetTop = finite(source.offsetTop)
+  return {
+    ...(deviceWidth === undefined ? {} : { deviceWidth }),
+    ...(deviceHeight === undefined ? {} : { deviceHeight }),
+    ...(pageScaleFactor === undefined ? {} : { pageScaleFactor }),
+    ...(offsetTop === undefined ? {} : { offsetTop }),
+  }
+}
+
 /** How long to wait for Chrome's debug port to accept connections after launch. */
 const LAUNCH_TIMEOUT_MS = 30_000
+
+/**
+ * File in the profile directory recording the CDP endpoint it is talking to.
+ *
+ * Chrome's own `DevToolsActivePort` cannot be used for this: it is written only when
+ * the browser is asked to choose a port itself (`--remote-debugging-port=0`), and
+ * this driver always asks for an explicit one — measured, the file is simply absent
+ * for an explicit port. So the identity check keeps its own record instead, in the
+ * directory a foreign process would have to write to in order to forge it.
+ *
+ * Named with a leading dot so it sits apart from Chrome's own profile files, which
+ * is cosmetic but keeps it obvious this is the plugin's and safe to delete.
+ */
+const ENDPOINT_RECORD_FILE = '.dsh-cdp-endpoint.json'
+
+/**
+ * Floor between two cursor queries, in milliseconds.
+ *
+ * A mouse can report far more moves a second than a person makes; asking at
+ * every one of them would turn a fast sweep across a page into a stream of round
+ * trips. 33ms is about thirty a second, which is well past the rate at which the
+ * shape under the pointer changes.
+ */
+const CURSOR_MIN_INTERVAL_MS = 33
+
+/**
+ * How long one viewport point is trusted without asking again.
+ *
+ * A pointer resting on a boundary jitters by a pixel and would otherwise keep
+ * the query running for as long as the user hovers there.
+ */
+const CURSOR_SAME_SPOT_MS = 50
+
+/**
+ * What one restart of Chrome costs the user, measured end to end.
+ *
+ * 2954ms from the panel's resolution change to the first frame at the new size,
+ * broken down on this project's Chrome: 2579ms to kill, wait for the process to
+ * go, relaunch, reconnect and re-open the page, plus 375ms for the reloaded page
+ * to paint its first screencast frame. None of that is idle time — the bulk is
+ * Chrome launching, not the plugin waiting.
+ *
+ * (A user can report far longer than this, because the client keeps polling and
+ * backing off while the panel is blank. That tail belongs to the transport; this
+ * side owns the 2.95s, and the frame is pushed the moment Chrome produces it.)
+ *
+ * Two facts here are a PROMISE, not an accident, and both are on display through
+ * {@link BrowserDriver.isRestarting}: the user is warned before it happens, and
+ * the page reloads, so form state and scroll position are gone — while the URL
+ * and the signed-in session survive (both live in the profile directory, not in
+ * the process; measured across a hard kill, cookies intact).
+ *
+ * Making this number smaller is welcome. Making it zero by not restarting is
+ * not: a screencast frame's pixel size follows the browser's surface scale,
+ * which is a launch property, so a skipped restart means every frame comes out
+ * at CSS size and the panel enlarges a soft picture — the exact defect this
+ * restart exists to remove.
+ */
+const RESTART_COST_MS = 2954
 
 /** Delay between probing the debug port during launch. */
 const LAUNCH_POLL_MS = 250
@@ -327,13 +785,339 @@ export class BrowserDriver {
   async setWindowVisible(visible: boolean): Promise<void> {
     const wanted = !visible
     if (this.options.headless === wanted) return
+    await this.withRestart(() => this.relaunch(() => {
+      this.options = { ...this.options, headless: wanted }
+    }))
+  }
+
+  /**
+   * Render Chrome's surface at a given device pixel ratio.
+   *
+   * This is the fix for the live view arriving blurry, and the reason it is a
+   * launch-level property is not obvious: `Emulation.setDeviceMetricsOverride`'s
+   * `deviceScaleFactor` does NOT enlarge a screencast frame. Measured against the
+   * Chrome this plugin ships against, with a 750x658 CSS viewport emulated:
+   *
+   * - `deviceScaleFactor: 2`, no `maxWidth`/`maxHeight`: frame **750x658**.
+   * - `deviceScaleFactor: 3`, no caps: frame **750x658**.
+   * - same viewport, Chrome launched with `--force-device-scale-factor=2`:
+   *   frame **1500x1316**, CSS viewport still 750x658.
+   *
+   * The screencast encodes the widget's backing surface, whose scale only the
+   * process-wide flag changes; the emulation field is what the PAGE believes its
+   * ratio to be (media queries, `devicePixelRatio`, canvas backing stores). Both
+   * matter, and they are not the same knob - which is why the page is told one
+   * ratio through emulation while the frame is produced at another.
+   *
+   * A frame smaller than the panel's device pixels is a picture the client has to
+   * enlarge, and no encoder setting recovers detail that was never captured;
+   * that is exactly the reported "very low resolution" complaint.
+   *
+   * Changing the ratio restarts Chrome, because the flag cannot be set on a
+   * running browser, and that restart is a destructive event the user can see
+   * coming: see {@link BrowserDriver.isRestarting} for the state to surface, and
+   * {@link RESTART_COST_MS} for what it costs.
+   *
+   * THE RESTART IS NOT OPTIONAL. A screencast frame's pixel size is fixed when
+   * the browser process starts, so a ratio that never reaches the command line
+   * means every frame is produced at CSS size and the panel enlarges it — the
+   * reported blur, back again. Anything that makes this call cheaper must make
+   * it cheaper by not needing a restart (a ratio that is already right, or a
+   * browser that is not running yet), never by skipping one.
+   *
+   * The restart is deliberately cheap to call: it is a no-op whenever the ratio
+   * is unchanged, and when the browser is not running yet - the common case,
+   * since the panel connects before the first page opens - the value is simply
+   * remembered for the next launch and nothing restarts.
+   * @param scale - the ratio to render at, or undefined to use Chrome's own (1).
+   * @returns the ratio Chrome is now running at, which is 1 for a browser this driver adopted rather than launched.
+   * @throws {BrowserError} when the driver is disposed or the restart fails.
+   */
+  async setDeviceScaleFactor(scale: number | undefined): Promise<number> {
+    if (this.disposed) throw new BrowserError('disposed', 'the side browser has been disposed')
+    // 1 is Chrome's own default and is stored as "unset", so a panel on a 1x
+    // display - the majority - asks for the ratio the browser already has and
+    // pays nothing. Normalising both sides before comparing is what makes that
+    // true: without it the first such request reads as a change from "unset" to
+    // 1 and restarts a perfectly good browser.
+    const requested = scale === undefined ? undefined : clampDeviceScale(scale)
+    const wanted = requested === undefined || requested === DEFAULT_DEVICE_SCALE ? undefined : requested
+    if (this.renderRatioOf(wanted) === this.renderRatioOf(this.deviceScaleFactor)) return this.effectiveDeviceScaleFactor()
+    this.deviceScaleFactor = wanted
+    // Nothing running: the recorded ratio is what the next launch of ours will
+    // produce, and there are no frames yet to contradict it — which matters,
+    // because the panel usually states its ratio before the first page opens.
+    // A browser we did not launch is the exception: it is rendering at whatever
+    // its owner chose, we may not restart it, and saying otherwise would have a
+    // consumer size its frame caps for detail Chrome will never produce.
+    if (this.process === undefined) {
+      return this.client?.isOpen === true ? DEFAULT_DEVICE_SCALE : this.renderRatioOf(this.deviceScaleFactor)
+    }
+    // The ratio is read AFTER the restart, never assumed from the request: the
+    // answer has to describe the browser that is actually running.
+    await this.withRestart(() => this.relaunch(() => {}))
+    return this.effectiveDeviceScaleFactor()
+  }
+
+  /**
+   * Whether Chrome is restarting right now, for any reason.
+   *
+   * This exists so the blank is not silent. A restart takes
+   * {@link RESTART_COST_MS} of measured wall clock during which there is no page
+   * to show, and it discards whatever the user had typed but not submitted - so
+   * the one thing the plugin must do is let the panel say so *before* the user
+   * wonders where their page went. Reading this on a poll is enough for a state
+   * route; {@link BrowserDriver.onRestartChange} is for a caller that wants the
+   * transition rather than the level.
+   *
+   * The level is cleared in a `finally`, so a relaunch that fails does not leave
+   * the browser permanently "restarting" - that failure is reported through the
+   * promise instead.
+   * @returns true from the moment a restart is decided until it settles.
+   */
+  isRestarting(): boolean {
+    return this.restarting
+  }
+
+  /**
+   * Subscribe to restart transitions.
+   *
+   * Transitions only, never the current level: a listener that arrives mid
+   * restart reads {@link BrowserDriver.isRestarting} for that, which keeps a
+   * subscription from having to replay history it was not there for.
+   * @param listener - called with true when a restart begins, false when it settles.
+   * @returns a disposer removing this listener; safe to call more than once.
+   */
+  onRestartChange(listener: (restarting: boolean) => void): () => void {
+    this.restartListeners.add(listener)
+    return () => {
+      this.restartListeners.delete(listener)
+    }
+  }
+
+  /**
+   * Subscribe to "the selected tab moved".
+   *
+   * ## Why this has to exist
+   *
+   * The live view mirrors whichever tab is selected, and the only thing that
+   * knew a selection had moved was `ScreencastBridge`'s half-second poll. A user
+   * who clicks a tab chip therefore waited up to 500ms before anything happened,
+   * and — the part that reads as a bug rather than as latency — if they clicked a
+   * second tab inside that window the poll might only ever see the second one,
+   * so the first click looked like it did nothing.
+   *
+   * The driver is the only place that knows: `selectTab`, `open`, `closeTab` and
+   * `dropTab` all write `selectedTabId` through {@link setSelectedTab}, which is
+   * where this is published. The poll stays as the reconciliation path for a
+   * selection that moved for a reason this driver cannot see (Chrome's own window
+   * being driven by something else), so nothing here replaces it.
+   *
+   * Transitions only. A caller that needs the level reads `listTabs()`.
+   * @param listener - called with the newly selected tab id, or undefined when nothing is left.
+   * @returns a disposer removing this listener; safe to call more than once.
+   */
+  onSelectionChange(listener: (tabId: string | undefined) => void): () => void {
+    this.selectionListeners.add(listener)
+    return () => {
+      this.selectionListeners.delete(listener)
+    }
+  }
+
+  /**
+   * Set the selected tab and tell every listener, but only on a real change.
+   *
+   * The single write path for the selection, so a new caller cannot forget to
+   * publish. Re-setting the tab that is already selected stays silent: the
+   * screencast bridge answers a notification by re-syncing, and re-syncing is
+   * cheap but not free, so a no-op must not look like a move.
+   * @param tabId - the tab to select, or undefined when there is none.
+   */
+  private setSelectedTab(tabId: string | undefined): void {
+    if (this.selectedTabId === tabId) {
+      // Already selected — but still make sure Chrome agrees.
+      //
+      // The activation below used to live after this early return, which made it a
+      // one-shot effect of a selection CHANGE. Chrome's front tab is not ours to
+      // keep, so it can move without this driver being told (a window focus change,
+      // another tool, the user clicking a tab in a real window). The streamed tab
+      // then silently becomes `hidden`, its compositor stops, and every frame is the
+      // page's own background — the reported black screen, measured at 6484 bytes of
+      // pure rgb(56,56,56) repeating identically while the DOM still held content.
+      //
+      // Re-asking on every call is what makes it a standing guarantee. `activateTarget`
+      // skips the CDP round trip when the target is already known to be in front, so
+      // this costs a comparison rather than a command.
+      void this.activateTarget(tabId)
+      return
+    }
+    this.selectedTabId = tabId
+    // Tell CHROME, not just ourselves.
+    //
+    // The selection above is this driver's own bookkeeping. Chrome has its own idea of
+    // which tab is in front, and it only paints that one: a background tab's renderer is
+    // throttled and its compositor stops producing frames, so both
+    // `Page.captureScreenshot` and `Page.startScreencast` keep returning the last surface
+    // it managed to produce — and for a page that has never been in front, that surface
+    // is a single flat field of the page's own background colour.
+    //
+    // That is the reported black screen: a flat, hard-edged rectangle of exactly one
+    // colour, appearing while scrolling and sometimes alternating with a correct view.
+    // Nothing in this class ever activated a target, so the page being streamed could be
+    // one Chrome considered hidden while a different tab held the front, and the panel
+    // then showed that page's frozen surface.
+    //
+    // Best-effort and deliberately not awaited: `setSelectedTab` is called from model
+    // bookkeeping that has to stay synchronous, and a browser that refuses the activation
+    // is a degraded view rather than a broken one — the next frame simply stays stale.
+    void this.activateTarget(tabId)
+    for (const listener of [...this.selectionListeners]) {
+      try {
+        listener(tabId)
+      } catch (error) {
+        console.warn('[dsh-sidebrowser] a selection listener threw:', error)
+      }
+    }
+  }
+
+  /**
+   * Ask Chrome to bring a tab to the front, so its compositor keeps producing frames.
+   *
+   * Chrome throttles and eventually stops compositing a tab that is not in front, so a
+   * page streamed from the background returns a frozen surface for ever. This is the only
+   * thing that makes Chrome's own notion of "in front" agree with
+   * {@link setSelectedTab}'s, and without it the panel can show a page that Chrome has
+   * stopped painting.
+   *
+   * Errors are swallowed on purpose: this is a liveness improvement rather than a command
+   * the caller asked for, so a detached browser or a closed tab must not turn a selection
+   * change into a failure.
+   * @param tabId - the tab to activate, or undefined when there is nothing to activate.
+   */
+  private async activateTarget(tabId: string | undefined): Promise<void> {
+    if (tabId === undefined) return
+    const tab = this.tabs.get(tabId)
+    if (tab === undefined) return
+    // Skipped when this target is already known to be in front.
+    //
+    // {@link setSelectedTab} now asks on every call rather than only on a change, and
+    // a selection is read on every poll. Without this the panel would send a CDP
+    // command per poll for a state that is almost always already correct — and the
+    // cache is per connection as well as per target, so a relaunched browser is asked
+    // again rather than assumed.
+    if (this.frontTargetId === tab.targetId && this.frontTargetClient === this.client) return
+    try {
+      const client = await this.requireClient()
+      await client.send('Target.activateTarget', { targetId: tab.targetId })
+      this.frontTargetId = tab.targetId
+      this.frontTargetClient = client
+    } catch (error) {
+      // Forget the claim: the activation did not happen, so the next call must retry
+      // rather than trust a cache that was written on a failure path.
+      this.frontTargetId = undefined
+      this.frontTargetClient = undefined
+      console.warn('[dsh-sidebrowser] could not bring the tab to the front:', error)
+    }
+  }
+
+  /**
+   * The target last successfully brought to the front, and the connection it was
+   * activated over.
+   *
+   * Remembered so the standing activation {@link setSelectedTab} performs is not a CDP
+   * round trip on every poll. Both fields are cleared on failure, and the connection is
+   * compared as well as the target so a relaunched browser is activated again.
+   */
+  private frontTargetId: string | undefined
+  private frontTargetClient: unknown
+
+  /**
+   * Run one relaunch with the restart state published around it.
+   *
+   * Listener failures are isolated: a consumer that throws must not turn a
+   * finished restart into a failed one, or leave the flag stuck on.
+   * @param restart - the relaunch to run.
+   * @returns the relaunch's result.
+   */
+  private async withRestart<T>(restart: () => Promise<T>): Promise<T> {
+    this.restarting = true
+    for (const listener of [...this.restartListeners]) this.notifyRestart(listener, true)
+    try {
+      return await restart()
+    } finally {
+      this.restarting = false
+      for (const listener of [...this.restartListeners]) this.notifyRestart(listener, false)
+    }
+  }
+
+  /**
+   * Deliver one restart transition, isolating the listener's failure.
+   * @param listener - the consumer to tell.
+   * @param restarting - the new state.
+   */
+  private notifyRestart(listener: (restarting: boolean) => void, restarting: boolean): void {
+    try {
+      listener(restarting)
+    } catch (error) {
+      console.warn('[dsh-sidebrowser] a restart listener threw:', error)
+    }
+  }
+
+  /**
+   * The ratio a stored request renders at, so "unset" and an explicit 1 compare equal.
+   * @param scale - the stored or requested ratio.
+   * @returns the ratio it means.
+   */
+  private renderRatioOf(scale: number | undefined): number {
+    return scale === undefined ? DEFAULT_DEVICE_SCALE : scale
+  }
+
+  /**
+   * The ratio Chrome's frames are actually produced at.
+   *
+   * Only a browser THIS driver launched can be carrying the flag; one it adopted
+   * on a fixed port is at whatever its owner chose, and reporting the flag we
+   * merely hold would make every frame look twice as sharp as it is.
+   * @returns the effective ratio, or 1 when the flag is unset or the browser is not ours.
+   */
+  private effectiveDeviceScaleFactor(): number {
+    return this.process !== undefined && this.deviceScaleFactor !== undefined ? this.deviceScaleFactor : 1
+  }
+
+  /**
+   * Restart Chrome against the same profile, re-opening what the user had.
+   *
+   * Shared by the window toggle and the device-ratio change: both are launch
+   * properties Chrome cannot change on a running process, and both must preserve
+   * the sign-in (which lives in the profile) and the pages (re-opened by URL).
+   *
+   * The old process is waited for rather than merely signalled, because
+   * `launch` reuses the remembered debug port and would otherwise adopt the very
+   * Chrome it is trying to replace - a relaunch that silently keeps the old
+   * flags is worse than one that visibly fails.
+   * @param mutate - applies the option change between shutdown and launch.
+   * @returns void.
+   * @throws {BrowserError} when the relaunch fails.
+   */
+  private async relaunch(mutate: () => void): Promise<void> {
+    const previous = this.process
     // Remember where the user was, so the window reappears on the same pages.
     const urls: string[] = []
     for (const tab of this.tabs.values()) {
       if (typeof tab.url === 'string' && tab.url !== '') urls.push(tab.url)
     }
     await this.shutdownBrowser()
-    this.options = { ...this.options, headless: wanted }
+    if (previous !== undefined && previous.exitCode === null) {
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 2_000)
+        timer.unref?.()
+        previous.once('exit', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    }
+    mutate()
     await this.launch()
     for (const url of urls.slice(0, 3)) {
       await this.open(url).catch(() => undefined)
@@ -365,7 +1149,53 @@ export class BrowserDriver {
    * arithmetic, not evidence that the user closed it.
    */
   private readonly tabCreationOrder = new Map<string, number>()
+
+  /**
+   * Chrome target ids a local `open()` is in the middle of claiming.
+   *
+   * `open()` cannot put its record into `tabs` until it has a session id, and
+   * `attachSession` is a round trip. In that window the target already exists in
+   * Chrome and already carries its real url, so a concurrent
+   * `Target.getTargets` snapshot finds a target that no record claims and adopts
+   * it as a brand-new tab. The user then holds two chips bound to one page —
+   * measured under a poll storm, six — and clicking between them switches
+   * nothing, because both resolve to the same `targetId`. It gets worse on the
+   * way out: `findByTargetId` returns only the first match, so the siblings are
+   * ghosts, and closing the group destroys the shared target on the first close
+   * and then fails with HTTP 400 for every remaining one.
+   *
+   * The epoch guard above does not cover this: it only discards snapshots taken
+   * *before* a local change, and these snapshots are taken after it. Reserving
+   * the id the moment Chrome hands it over is what makes the window invisible to
+   * adoption.
+   */
+  private readonly pendingTargets = new Set<string>()
+
+  /**
+   * The refresh that is currently in flight, if any.
+   *
+   * Two snapshots of the same browser are not merely redundant, they race: both
+   * call `Target.getTargets`, both miss a target that neither has inserted yet
+   * (the insert awaits an attach), and both then adopt it. Coalescing the calls
+   * gives one snapshot at a time, so a poll storm cannot multiply a tab.
+   */
+  private refreshInFlight: Promise<void> | undefined
   private nextCreationOrder = 0
+
+  /**
+   * When the driver last delivered synthesized input to a page.
+   *
+   * The only available proxy for "the user asked for this". An adopted tab
+   * appearing shortly after real input is one the input caused — a link with
+   * `target=_blank`, or a script opening a window in response to a click — and the
+   * live view follows it. One appearing against a page nobody has touched is the
+   * page acting on its own, and the view stays where the user put it.
+   *
+   * Updated by {@link noteUserInput} on every path that reaches a page as input,
+   * including the text and composition paths, because any of them can be what a
+   * page responds to with `window.open`.
+   */
+  private lastUserInputAt = 0
 
   /**
    * Remote object id of each tab's page global scope, keyed by CDP session id.
@@ -378,6 +1208,39 @@ export class BrowserDriver {
 
   /** Monotonic tab-id counter; keeps ids readable and independent of target ids. */
   private nextTabSeq = 1
+
+  /**
+   * Tabs Chrome is currently pushing frames for, mapped to the flat session id
+   * that screencast belongs to.
+   *
+   * The session id is part of the key's meaning, not bookkeeping: a tab whose
+   * renderer was replaced is addressed by a new session, and frames arriving on
+   * the old one describe a page that no longer exists. Keying on the session is
+   * what keeps a late frame from a dead renderer out of the live view.
+   */
+  private readonly screencastTabs = new Map<string, string>()
+
+  /**
+   * Unsubscribes from `Page.screencastFrame`, held while any tab is streaming.
+   *
+   * One CDP subscription serves every screencast, and it exists only while there
+   * is something to receive: leaving it attached after the last tab stops would
+   * keep Chrome's encoder pushing frames into a listener set nobody reads.
+   */
+  private unsubscribeScreencast: (() => void) | undefined
+
+  /** Listeners every pushed frame is fanned out to, each tagged with its tab. */
+  private readonly screencastListeners = new Set<ScreencastFrameListener>()
+
+  /**
+   * The viewport override in force per session, when this driver applied one.
+   *
+   * Remembered because it decides what a screencast frame is allowed to be: a
+   * frame cap below the emulated page's DEVICE size silently downsamples the
+   * picture back to the blur the device ratio exists to remove, and only the
+   * driver knows both the emulated size and the ratio Chrome renders at.
+   */
+  private readonly emulatedMetrics = new Map<string, { width: number, height: number, deviceScaleFactor: number }>()
 
   /** Set while a launch is in progress, so concurrent callers share one launch. */
   private launching: Promise<void> | undefined
@@ -393,7 +1256,36 @@ export class BrowserDriver {
    */
   constructor(options: BrowserDriverOptions = {}) {
     this.options = { ...options }
+    this.deviceScaleFactor = options.deviceScaleFactor === undefined ? undefined : clampDeviceScale(options.deviceScaleFactor)
   }
+
+  /** The device pixel ratio Chrome is to be launched at; see {@link setDeviceScaleFactor}. */
+  private deviceScaleFactor: number | undefined
+
+  /** True from the moment a restart is decided until it settles. */
+  private restarting = false
+
+  /** Consumers of the restart state; see {@link onRestartChange}. */
+  private readonly restartListeners = new Set<(restarting: boolean) => void>()
+
+  /**
+   * Consumers of "the selected tab changed"; see {@link onSelectionChange}.
+   *
+   * Separate from the restart listeners because the two events have nothing in
+   * common beyond being interesting to a long-lived consumer: a restart is rare
+   * and destructive, a selection change is ordinary and happens on every click
+   * in the tab strip.
+   */
+  private readonly selectionListeners = new Set<(tabId: string | undefined) => void>()
+
+  /**
+   * Where the cursor was last asked about, and when.
+   *
+   * Per driver rather than per tab, because the throttle is about not asking the
+   * page too often — and a pointer that has not moved has not become more
+   * interesting because the selection did.
+   */
+  private lastCursorQuery: { x: number, y: number, at: number } | undefined
 
   /**
    * Ensure Chrome is running and attached, launching it if needed.
@@ -426,6 +1318,10 @@ export class BrowserDriver {
    * @throws {BrowserError} when no executable exists or the port never opens.
    */
   private async launch(): Promise<void> {
+    // Any screencast subscription belonged to the connection that just died with
+    // the browser, and the tabs it described went with it; `startScreencast`
+    // re-arms against the client this method installs below.
+    this.resetScreencasts()
     const executable = await resolveExecutable(this.options.executablePath)
     if (executable === undefined) {
       throw new BrowserError('no-browser', 'no Chrome/Chromium/Edge executable found; set the side browser executable in its settings')
@@ -444,10 +1340,16 @@ export class BrowserDriver {
       '--no-first-run',
       '--no-default-browser-check',
       ...(this.options.headless === true ? ['--headless=new'] : []),
+      // The only knob that makes a screencast frame device-sized; see
+      // `setDeviceScaleFactor` for the measurement behind that claim.
+      ...(this.deviceScaleFactor === undefined ? [] : [`--force-device-scale-factor=${this.deviceScaleFactor}`]),
       ...(this.options.extraArgs ?? []),
     ]
-    // Reuse an already-listening debug port if it belongs to a live browser.
-    const existing = await this.tryConnect(port)
+    // Reuse an already-listening debug port, but only if the listener is provably
+    // the browser using this profile. This is the adoption path — the one that runs
+    // when nothing was launched — so it is the one a stranger can be adopted on.
+    // See `belongsToProfile`.
+    const existing = await this.tryConnect(port, userDataDir, true)
     if (existing !== undefined) {
       this.client = existing
       this.watchDestroyedTargets(existing)
@@ -481,14 +1383,40 @@ export class BrowserDriver {
   }
 
   /**
-   * Probe a debugging port and, if a browser answers, connect to it.
+   * Probe a debugging port and, if OUR browser answers, connect to it.
    *
-   * Used both before launching (to adopt a live browser on a fixed port) and
-   * after launching (to attach to the one we just started).
+   * ## Why the answer is not enough
+   *
+   * The port is remembered across relaunches on purpose — toggling the window must
+   * not hand the old Chrome's port to an unrelated process in between — and that is
+   * exactly what makes "something is listening" an unsafe test. This port is
+   * memorised for the life of the plugin, and between two launches anything can take
+   * it: a Chromium the user started themselves, an Electron app's debug port, or
+   * `node --inspect` on a busy machine. Anyone of those answers `/json/version`
+   * perfectly well.
+   *
+   * Adopting a foreign listener is not a cosmetic failure. The driver would then
+   * drive whatever page that browser has open, publish its frames into the user's
+   * sidebar, and — the part that matters — forward the user's typing into it.
+   *
+   * ## How identity is established
+   *
+   * By the endpoint URL the profile recorded at its last connect. Chrome generates a
+   * fresh identifier in the WebSocket path on every launch and nothing outside the
+   * browser chooses it, so a stranger cannot answer with ours without being the
+   * process that generated it. See {@link isRecordedEndpoint} for why Chrome's own
+   * `DevToolsActivePort` was tried first and does not work here.
+   *
+   * Refusing on a mismatch is the safe direction. A miss only means launching a
+   * second browser instead of reusing one, which the next tick recovers from; a
+   * false accept means driving somebody else's browser.
    * @param port - the CDP port to probe.
+   * @param userDataDir - this driver's profile directory, when it has one.
+   * @param requireOwnership - whether to demand the profile's recorded endpoint, which
+   *   only the adoption path does; see the note at the call site.
    * @returns a connected client, or undefined when nothing usable answers.
    */
-  private async tryConnect(port: number): Promise<CdpClient | undefined> {
+  private async tryConnect(port: number, userDataDir?: string, requireOwnership = false): Promise<CdpClient | undefined> {
     let webSocketUrl: string
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/version`)
@@ -499,10 +1427,99 @@ export class BrowserDriver {
     } catch {
       return undefined
     }
+    // Only the ADOPTION path asks who is answering. The connect after a launch is
+    // to a browser this method's caller started a moment ago, so checking there
+    // would compare the profile's previous record against a brand-new endpoint and
+    // refuse the browser we just started.
+    if (requireOwnership && userDataDir !== undefined && !await this.isRecordedEndpoint(webSocketUrl, userDataDir)) {
+      return undefined
+    }
+    let client: CdpClient
     try {
-      return await CdpClient.connect(webSocketUrl)
+      client = await CdpClient.connect(webSocketUrl)
     } catch {
       return undefined
+    }
+    // Recorded on BOTH paths, so the next Host restart has something to compare
+    // against. This is the write half of the guard below.
+    if (userDataDir !== undefined) await this.recordEndpoint(webSocketUrl, userDataDir)
+    return client
+  }
+
+  /**
+   * Whether the endpoint answering on this port is the one this profile recorded.
+   *
+   * ## Why the first attempt at this was wrong, and how it was caught
+   *
+   * The obvious signal is Chrome's own `DevToolsActivePort` file: it holds the port
+   * the browser bound, and it lives in the user-data directory a foreign process
+   * cannot write to. It was measured before shipping, and it does not work here:
+   *
+   *     --remote-debugging-port=0      -> file says 5618
+   *     --remote-debugging-port=12777  -> FILE ABSENT
+   *     --remote-debugging-port=12778  -> FILE ABSENT
+   *
+   * Chrome writes that file so a caller who asked for port 0 can discover what it
+   * chose. This driver always asks for an explicit port — either the operator's or
+   * one it picked itself — so the file is never written, and a guard reading it
+   * would have compiled, passed its tests, and protected nothing. That is worse
+   * than no guard: the comment would have told the next person the case was handled.
+   *
+   * ## What is used instead
+   *
+   * Chrome generates a fresh identifier in the WebSocket path on every launch —
+   * `ws://127.0.0.1:6025/devtools/browser/3ca0570c-…` — and nothing outside the
+   * browser chooses or can predict it. Recording that URL in the profile at every
+   * successful connect and comparing it on the next adoption is therefore a test
+   * that a stranger cannot pass: to answer with our identifier it would have to BE
+   * the process that generated it.
+   *
+   * It also answers the case `DevToolsActivePort` could not: our browser dying and
+   * something else taking its port. The old record is still there, the stranger's
+   * identifier is different, and the adoption is refused.
+   *
+   * ## When the question cannot be put
+   *
+   * An absent or unreadable record answers `true`, which is deliberately the
+   * permissive direction. There is nothing to compare against on a profile's first
+   * ever run, and a profile written by an older version of this plugin has no record
+   * either — refusing both would break the one thing this record exists to protect,
+   * a Host restart adopting the browser that outlived it. The guard is against a
+   * stranger being adopted, not a licensing check on a browser.
+   * @param webSocketUrl - the endpoint the listener on the probed port reports.
+   * @param userDataDir - the profile directory this driver uses.
+   * @returns whether the endpoint is provably ours, or cannot be proven foreign.
+   */
+  private async isRecordedEndpoint(webSocketUrl: string, userDataDir: string): Promise<boolean> {
+    let recorded: string
+    try {
+      const text = await readFile(join(userDataDir, ENDPOINT_RECORD_FILE), 'utf8')
+      const parsed = JSON.parse(text) as { webSocketDebuggerUrl?: unknown }
+      if (typeof parsed.webSocketDebuggerUrl !== 'string' || parsed.webSocketDebuggerUrl === '') return true
+      recorded = parsed.webSocketDebuggerUrl
+    } catch {
+      return true
+    }
+    return recorded === webSocketUrl
+  }
+
+  /**
+   * Remember the endpoint this profile is talking to, for the check above.
+   *
+   * Best effort on purpose. A profile directory that cannot be written is a
+   * permissions problem the launch path will report on its own terms; failing here
+   * as well would turn a read-only `userDataDir` into a browser that never starts.
+   * The cost of a missed write is that the next adoption falls back to the
+   * permissive branch, which is the behaviour that shipped before this guard existed.
+   * @param webSocketUrl - the endpoint that answered.
+   * @param userDataDir - the profile directory this driver uses.
+   */
+  private async recordEndpoint(webSocketUrl: string, userDataDir: string): Promise<void> {
+    try {
+      const body = JSON.stringify({ webSocketDebuggerUrl: webSocketUrl, recordedAt: new Date().toISOString() })
+      await writeFile(join(userDataDir, ENDPOINT_RECORD_FILE), body, 'utf8')
+    } catch {
+      // See above: a missed record degrades the guard, it does not break the launch.
     }
   }
 
@@ -575,19 +1592,24 @@ export class BrowserDriver {
    *
    * Shared by the snapshot diff, `Target.targetDestroyed` and `closeTab` so no
    * path can forget one of the three things that must go together: the tab row,
-   * its creation order, and the renderer-bound global handle.
+   * its creation order, and the renderer-bound global handle. The screencast
+   * bookkeeping goes with them: a dropped tab's session is gone, so no
+   * `Page.stopScreencast` could ever be answered, and leaving the entry behind
+   * would pin a subscription to a page that no longer exists.
    * @param tabId - the tab to forget.
    */
   private dropTab(tabId: string): void {
+    this.releaseScreencast(tabId)
     const tab = this.tabs.get(tabId)
     this.tabs.delete(tabId)
     this.tabCreationOrder.delete(tabId)
     if (tab !== undefined) {
       this.globalObjectIds.delete(tab.sessionId)
+      this.emulatedMetrics.delete(tab.sessionId)
     }
     if (this.selectedTabId === tabId) {
       const next = this.tabs.keys().next()
-      this.selectedTabId = next.done ? undefined : next.value
+      this.setSelectedTab(next.done ? undefined : next.value)
     }
     this.syncSelectionFlag()
   }
@@ -643,12 +1665,47 @@ export class BrowserDriver {
    * Chrome may close a tab behind the driver's back (the user closes the real
    * window); resyncing keeps the model honest so commands never act on a dead
    * target.
+   *
+   * This is also the ONLY place a tab the driver did not open is discovered, so
+   * it is where a page-opened tab is made the selected one — see the adoption
+   * rule at the end of the body for why that belongs here rather than on a CDP
+   * event.
    * @throws {BrowserError} when the browser is not attached.
    */
   private async refreshTargets(): Promise<void> {
+    // One snapshot at a time. `listTabs` runs this on every poll, so a panel
+    // that is merely redrawing can have several of these in the air at once, and
+    // concurrent snapshots of the same browser do not agree: each misses a
+    // target the other has not inserted yet and each adopts it, which is how one
+    // page became six chips. Joining the snapshot already running is also the
+    // cheapest answer — the later caller wants "what does the browser have", and
+    // an in-flight read of that is exactly as good as a new one.
+    const inFlight = this.refreshInFlight
+    if (inFlight !== undefined) return await inFlight
+    const run = this.snapshotTargets()
+    this.refreshInFlight = run
+    try {
+      await run
+    } finally {
+      if (this.refreshInFlight === run) this.refreshInFlight = undefined
+    }
+  }
+
+  /**
+   * Read the browser's targets and reconcile the tab model with them.
+   *
+   * Called only through {@link refreshTargets}, which serializes it.
+   */
+  private async snapshotTargets(): Promise<void> {
     const epoch = this.tabModelEpoch
     // Anything created from here on is invisible to the snapshot below.
     const startedOrder = this.nextCreationOrder
+    // Whether the user already had a tab in front, captured before this snapshot
+    // can add to or prune the model. It is the difference between "a running
+    // browser was adopted" (there was no selection, so the pre-existing
+    // first-tab rule decides) and "a page opened a tab while the user was
+    // looking at one" (the new tab is what makes the click visible).
+    const hadSelection = this.selectedTabId !== undefined && this.tabs.has(this.selectedTabId)
     const client = await this.requireClient()
     const result = await client.sendObject('Target.getTargets')
     // A local change (open/close) happened while this snapshot was in flight;
@@ -668,10 +1725,32 @@ export class BrowserDriver {
       const infoUrl = typeof info.url === 'string' ? info.url : ''
       const existing = this.findByTargetId(info.targetId)
       if (isUntrackableUrl(infoUrl)) {
-        if (existing !== undefined) this.dropTab(existing.id)
+        // A tab that was ALREADY blank is the `+ 新标签页` the user asked for,
+        // and it must survive: `open()` creates it on `about:blank` on purpose,
+        // so dropping every untrackable target would make the button create a
+        // chip that erases itself on the very next poll. A tab that *became*
+        // untrackable is the other case — the user navigated a real page onto a
+        // browser surface — and removing that one is the point of this rule.
+        if (existing !== undefined && !isUntrackableUrl(existing.url)) this.dropTab(existing.id)
         continue
       }
-      if (existing !== undefined) continue
+      if (existing !== undefined) {
+        // The target is known, but its url and title are not frozen: the page may
+        // have navigated, redirected or retitled itself since adoption, and this
+        // snapshot is the only place that hears about it. Leaving the cached
+        // values alone made a chip name a page the tab had long left — the strip
+        // said `cn.bing.com` while the page was on `httpbin.org`.
+        // Only these two fields are touched. Rewriting the record wholesale would
+        // drop `sessionId`, which is the live handle every command needs.
+        const title = typeof info.title === 'string' ? info.title : ''
+        if (existing.url !== infoUrl) existing.url = infoUrl
+        if (existing.title !== title) existing.title = title
+        continue
+      }
+      // Claimed by a local `open()` that has not finished inserting its record
+      // yet. Adopting it here is the duplicate-chip bug; `open()` owns this
+      // target and will publish it under its own id.
+      if (this.pendingTargets.has(info.targetId)) continue
       const id = this.newTabId()
       this.tabs.set(id, {
         id,
@@ -705,9 +1784,51 @@ export class BrowserDriver {
       if ((this.tabCreationOrder.get(id) ?? -1) >= startedOrder) continue
       this.dropTab(id)
     }
+    // A tab the PAGE opened (`window.open`, `target=_blank`, a link that spawns
+    // one) reaches the model here and nowhere else: `open()` is the driver acting,
+    // and every CDP event carries information a poll already has. Adopting such a
+    // tab WITHOUT selecting it is one reported bug — the tab is in the strip, the
+    // panel keeps showing the old page, and the click looks like it did nothing —
+    // and selecting it unconditionally is the other: the picture is taken away
+    // from what the user was reading by a page that opened a window on its own.
+    //
+    // Both reports are real, and they are the same event on the wire: nothing in
+    // `Target.getTargets` says whether a person asked for this. So the driver
+    // supplies the missing fact from the only place that has it — whether it just
+    // delivered input to a page. A tab appearing within
+    // {@link USER_GESTURE_WINDOW_MS} of a synthesized click or keystroke is one the
+    // user caused and the view follows it; one appearing against a page nobody has
+    // touched is the page acting alone, and the selection stays put. See
+    // {@link BrowserDriver.noteUserInput}.
+    //
+    // The decision rests on what this snapshot ADDED, not on what it contains, and
+    // that distinction is the whole of the 4ed452b guarantee: a resync that
+    // re-lists the same targets adds nothing and therefore moves nothing, so a
+    // user's deliberate `selectTab` survives every later poll. For the same reason
+    // a released snapshot can be discarded wholesale above without a second flag
+    // to remember what it was about to do — `selectedTabId` stays the single source
+    // of truth for which tab is in front. The gesture test does not weaken that: it
+    // can only ever apply to a tab this snapshot is adopting for the first time.
+    //
+    // A tab the driver itself opened is not affected either way. `open()` sets the
+    // selection directly and never routes through here, because a caller that asked
+    // for a tab has plainly asked for it.
+    //
+    // Non-page targets never reach `added`: they are filtered by `type !== 'page'`
+    // above, so a service worker, iframe or dedicated worker that appears steals
+    // nothing.
+    if (this.options.autoSelectNewTabs !== false
+      && hadSelection
+      && added.length > 0
+      && this.userInputIsRecent()) {
+      // Several new tabs in one snapshot carry no information to choose between
+      // them; the last is the most recently created, which is the same tab
+      // repeated `open()` calls would leave selected.
+      this.setSelectedTab(added[added.length - 1])
+    }
     if (this.selectedTabId === undefined || !this.tabs.has(this.selectedTabId)) {
       const first = this.tabs.keys().next()
-      if (!first.done) this.selectedTabId = first.value
+      if (!first.done) this.setSelectedTab(first.value)
     }
     this.syncSelectionFlag()
   }
@@ -783,6 +1904,22 @@ export class BrowserDriver {
    * @returns the target tab, or undefined when none exists.
    */
   private async resolveTab(tabId?: string): Promise<BrowserTabInfo | undefined> {
+    return this.resolveTabNow(tabId)
+  }
+
+  /**
+   * Resolve which tab a command should act on, without yielding.
+   *
+   * The same rule as {@link resolveTab}, split out because one caller must not
+   * yield between deciding and sending: a screencast stop that reaches Chrome
+   * after a replacement's start cancels the replacement instead of the source it
+   * was meant to stop. Splitting keeps the rule in ONE place, so the two cannot
+   * drift apart.
+   * @param tabId - an optional explicit tab id from a caller.
+   * @returns the target tab, or undefined when none exists.
+   * @throws {BrowserError} when an explicit tab id is not tracked.
+   */
+  private resolveTabNow(tabId?: string): BrowserTabInfo | undefined {
     if (tabId !== undefined && tabId !== '') {
       const tab = this.tabs.get(tabId)
       if (tab !== undefined) return tab
@@ -827,24 +1964,51 @@ export class BrowserDriver {
     // Invalidate any in-flight snapshot before it is taken, so a refresh that
     // predates this tab cannot delete it the moment its response lands.
     this.tabModelEpoch++
-    const url = resolveNavigationTarget(target)
+    // A blank target is the one non-http url this method accepts, and it has to
+    // be accepted here because it is what "new tab" *means*. `resolveNavigationTarget`
+    // exists to keep synthesized navigation off `chrome://` and `about:` surfaces,
+    // which is right for {@link navigate} — but applying it to the creation path
+    // made the panel's own `+ 新标签页` button a guaranteed HTTP 400, so the strip
+    // could never gain a tab. The blank page is created and then simply left
+    // blank, which is precisely a browser's new-tab behaviour.
+    //
+    // Only a *named* blank surface counts. An empty or whitespace-only string is
+    // still refused: it says the caller forgot to pass a url, which is a bug in
+    // the caller worth reporting, whereas `about:blank` is an explicit request for
+    // an empty tab. Treating both as "new tab" would turn every malformed call
+    // into a silently created tab.
+    const blank = isUntrackableUrl(target.trim())
+    const url = blank ? 'about:blank' : resolveNavigationTarget(target)
     const client = await this.requireClient()
     const created = await client.sendObject('Target.createTarget', { url: 'about:blank' })
     const targetId = typeof created.targetId === 'string' ? created.targetId : ''
     if (targetId === '') throw new BrowserError('open-failed', 'Chrome did not return a target id for the new tab')
-    const sessionId = await this.attachSession(targetId)
-    await client.send('Page.navigate', { url }, sessionId).catch((error: unknown) => {
-      throw new BrowserError('navigate-failed', messageOf(error))
-    })
-    const id = this.newTabId()
-    const tab: BrowserTabInfo = { id, targetId, sessionId, url, title: '', selected: true }
-    this.tabs.set(id, tab)
-    this.selectedTabId = id
-    this.syncSelectionFlag()
-    // Wait for the first paint so the tab carries a real title and the sidebar
-    // does not show an empty tab strip entry until the next refresh.
-    await this.waitForLoad(sessionId)
-    return tab
+    // Reserved before the attach, because the attach is the window: from here
+    // until the record lands in `tabs`, a concurrent refresh would find this
+    // target unclaimed and adopt it as a second tab pointing at the same page.
+    this.pendingTargets.add(targetId)
+    try {
+      const sessionId = await this.attachSession(targetId)
+      if (!blank) {
+        await client.send('Page.navigate', { url }, sessionId).catch((error: unknown) => {
+          throw new BrowserError('navigate-failed', messageOf(error))
+        })
+      }
+      const id = this.newTabId()
+      const tab: BrowserTabInfo = { id, targetId, sessionId, url, title: '', selected: true }
+      this.tabs.set(id, tab)
+      this.setSelectedTab(id)
+      this.syncSelectionFlag()
+      // Wait for the first paint so the tab carries a real title and the sidebar
+      // does not show an empty tab strip entry until the next refresh.
+      await this.waitForLoad(sessionId)
+      return tab
+    } finally {
+      // Released on every path. A failed open leaves no record, so holding the
+      // reservation would hide the tab Chrome did create from every later
+      // refresh — the one outcome worse than the duplicate it prevents.
+      this.pendingTargets.delete(targetId)
+    }
   }
 
   /**
@@ -985,7 +2149,7 @@ export class BrowserDriver {
   async selectTab(tabId: string): Promise<BrowserTabInfo> {
     const tab = await this.resolveTab(tabId)
     if (tab === undefined) throw new BrowserError('tab-not-found', `no tab with id ${tabId}`)
-    this.selectedTabId = tab.id
+    this.setSelectedTab(tab.id)
     this.syncSelectionFlag()
     return tab
   }
@@ -1221,6 +2385,7 @@ export class BrowserDriver {
    * @param y - viewport y coordinate.
    */
   private async synthesizeClick(client: CdpClient, sessionId: string, x: number, y: number): Promise<void> {
+    this.noteUserInput()
     const common = { x, y, button: 'left', clickCount: 1 }
     await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...common }, sessionId)
     await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...common }, sessionId)
@@ -1247,6 +2412,10 @@ export class BrowserDriver {
         const focused = await this.evaluate(client, tab.sessionId, FOCUS_HELPER_EXPRESSION, [selector])
         if (focused !== true) throw new BrowserError('selector-not-found', `could not focus an element matching ${JSON.stringify(selector)}`)
       }
+      // Bulk text is a deliberate act, unlike a composition preedit: this is the
+      // `插入` path and the agent's own `type`, and both mean "put this in the box
+      // and submit it". An empty insert is not an act at all.
+      if (text !== '') this.noteUserInput()
       await client.send('Input.insertText', { text }, tab.sessionId)
     })
   }
@@ -1266,6 +2435,10 @@ export class BrowserDriver {
     if (key.trim() === '') throw new BrowserError('bad-key', 'key must not be empty')
     await this.withLiveTab(tabId, async tab => {
       const client = await this.requireClient()
+      // Stamped here as well as in `dispatchKey`, because this path does not go
+      // through it and pressing Enter to submit a form is exactly the act whose
+      // handler opens a window.
+      if (!MODIFIER_KEYS.has(key)) this.noteUserInput()
       const params = { key, code: key, windowsVirtualKeyCode: virtualKeyCode(key), nativeVirtualKeyCode: virtualKeyCode(key) }
       await client.send('Input.dispatchKeyEvent', { type: 'keyDown', ...params }, tab.sessionId)
       await client.send('Input.dispatchKeyEvent', { type: 'keyUp', ...params }, tab.sessionId)
@@ -1286,6 +2459,390 @@ export class BrowserDriver {
   }
 
   /**
+   * Record that real input just reached a page.
+   *
+   * Called by every path that delivers synthesized input, because any of them can
+   * be what a page responds to by opening a window: a click on a `target=_blank`
+   * link, a keystroke that submits a form whose handler calls `window.open`, a
+   * composition commit in a search box that opens a results window.
+   *
+   * Only the *fact* and the *time* are kept, never what kind of input it was. The
+   * question {@link BrowserDriver.refreshTargets} has to answer is "did anything
+   * the user did plausibly cause this tab", and the kind of gesture does not
+   * narrow that: every one of them can open a window.
+   *
+   * What is NOT stamped matters as much as what is, and each exclusion has the same
+   * shape — it is input a page receives continuously while the user is merely
+   * looking at it, so counting it would hold the window open permanently and let a
+   * popup on a timer pass as user-caused:
+   *
+   * - pointer moves and hover (they arrive many times a second, and the live view
+   *   mirrors every one of them)
+   * - scroll wheels (an ordinary ad trigger, and a wheel does not navigate)
+   * - `keyUp` (the deliberate half already arrived as `keyDown`)
+   * - modifier keys on their own (see {@link MODIFIER_KEYS})
+   * - an in-progress composition, which is still the IME's to change
+   *
+   * Nothing here is a security boundary and nothing depends on it: a page that
+   * opens a window is adopted either way, and this decides only which tab the
+   * picture is showing.
+   */
+  private noteUserInput(): void {
+    this.lastUserInputAt = Date.now()
+  }
+
+  /**
+   * Whether a tab that just appeared is plausibly one the user asked for.
+   *
+   * See {@link USER_GESTURE_WINDOW_MS} for why the window is wide, and
+   * {@link BrowserDriver.lastUserInputAt} for what this is approximating.
+   * @returns true when synthesized input landed recently enough to be the cause.
+   */
+  private userInputIsRecent(): boolean {
+    if (this.lastUserInputAt === 0) return false
+    return Date.now() - this.lastUserInputAt <= USER_GESTURE_WINDOW_MS
+  }
+
+  /**
+   * Send one raw `Input.dispatchMouseEvent` at a viewport position.
+   *
+   * `click` and `scroll` exist for the agent's convenience, but an interactive
+   * live view needs what a user's hand actually does: move the pointer, hover,
+   * drag with `buttons` held, right-click, double-click, and scroll a tab the
+   * pointer is over rather than at the origin. Those gestures are exactly the
+   * single CDP events this exposes, and refusing to compose them would leave
+   * the sidebar's live view second-class next to a real window.
+   *
+   * Coordinates are CSS pixels of the page viewport, the same space
+   * {@link BrowserDriver.click} reports an element's centre in.
+   *
+   * A dead session is deliberately NOT swallowed here, for the same reason
+   * `captureOnTab` re-throws it: "the session is gone" is not a lost pointer
+   * move, and letting it pass as a generic input failure would hide it from the
+   * healing path in {@link withLiveTab}.
+   * @param params - the CDP mouse event fields; see {@link MouseDispatchParams}.
+   * @param tabId - optional explicit tab id.
+   * @returns void.
+   * @throws {BrowserError} when no page is open, the tab id is unknown, or the tab's session is gone.
+   */
+  async dispatchMouse(params: MouseDispatchParams, tabId?: string): Promise<string | undefined> {
+    return await this.withLiveTab(tabId, async tab => {
+      const client = await this.requireClient()
+      // Only a press or a release is the user ASKING for anything. This method
+      // also carries every pointer move the live view mirrors, and stamping those
+      // would keep the gesture window permanently warm while the user merely
+      // hovers — which would restore the other bug in full, because a page that
+      // opens a popup on a timer would then always look user-caused. A wheel is
+      // deliberate too, but scroll-triggered popups are an ordinary ad pattern and
+      // a wheel does not navigate, so it is left out for the same reason.
+      if (params.type === 'mousePressed' || params.type === 'mouseReleased') this.noteUserInput()
+      await client.send('Input.dispatchMouseEvent', {
+        type: params.type,
+        x: params.x,
+        y: params.y,
+        ...(params.button === undefined ? {} : { button: params.button }),
+        ...(params.buttons === undefined ? {} : { buttons: params.buttons }),
+        ...(params.clickCount === undefined ? {} : { clickCount: params.clickCount }),
+        ...(params.deltaX === undefined ? {} : { deltaX: params.deltaX }),
+        ...(params.deltaY === undefined ? {} : { deltaY: params.deltaY }),
+        ...(params.modifiers === undefined ? {} : { modifiers: params.modifiers }),
+      }, tab.sessionId)
+      // Only a move can change the answer, and only a move that actually landed
+      // somewhere new is worth a round trip; see {@link BrowserDriver.cursorAt}.
+      if (params.type !== 'mouseMoved') return undefined
+      return await this.cursorForMove(client, tab, params.x, params.y)
+    })
+  }
+
+  /**
+   * The CSS cursor the page wants under a viewport point, for the mirrored panel.
+   *
+   * The panel draws a picture of a page, so the pointer over that picture belongs
+   * to the panel and cannot be the page's own cursor — which is why a user sees
+   * an arrow where the page says "this is a link". This is the one query that
+   * turns that picture back into something that feels like the real window.
+   *
+   * Asked on real pointer movement, not on a timer and not per frame: the client
+   * already coalesces moves, so this costs one round trip per move the user
+   * actually made, and a round trip on loopback is about a millisecond.
+   * Measured against a page animating at 240fps: 30 queries a second left it at
+   * 240.1fps, and so did 60. The alternative — `DOM.getNodeForLocation` plus
+   * `CSS.getComputedStyleForNode`, which needs no script in the page — costs
+   * three round trips and 2-3ms, so the script path wins on both counts.
+   *
+   * Nothing is injected: this is a constructed expression called against the
+   * page's global object with the coordinates as serialised arguments, the same
+   * mechanism every other page helper here uses.
+   * @param client - the CDP client.
+   * @param tab - the tab whose page is being mirrored.
+   * @param x - viewport x coordinate.
+   * @param y - viewport y coordinate.
+   * @returns a CSS cursor keyword, or undefined when this move was not worth asking about.
+   */
+  private async cursorForMove(client: CdpClient, tab: BrowserTabInfo, x: number, y: number): Promise<string | undefined> {
+    const now = Date.now()
+    const last = this.lastCursorQuery
+    // Two guards, because they answer different questions: "is this the same
+    // spot I just asked about" (a jittery pointer inside one element) and "am I
+    // asking too often" (a fast sweep across the screen).
+    if (last !== undefined && last.x === x && last.y === y && now - last.at < CURSOR_SAME_SPOT_MS) return undefined
+    if (last !== undefined && now - last.at < CURSOR_MIN_INTERVAL_MS) return undefined
+    this.lastCursorQuery = { x, y, at: now }
+    const value = await this.evaluate(client, tab.sessionId, CURSOR_AT_EXPRESSION, [x, y]).catch(() => undefined)
+    return typeof value === 'string' ? normalizeCursor(value) : undefined
+  }
+
+  /**
+   * Send one raw `Input.dispatchKeyEvent`.
+   *
+   * `pressKey` sends a whole keyDown/keyUp pair for one key name; an interactive
+   * live view needs the individual events instead — a held key (keyDown with no
+   * keyUp), the `char` a text field expects between them, and modifier keys
+   * that are never released. Chrome also needs the numeric virtual key code for
+   * the page's handlers to recognise the key at all, so it is derived from `key`
+   * exactly as in {@link pressKey} when the caller omits it.
+   *
+   * A dead session is deliberately NOT swallowed; see {@link dispatchMouse}.
+   * @param params - the CDP key event fields; see {@link KeyDispatchParams}.
+   * @param tabId - optional explicit tab id.
+   * @returns void.
+   * @throws {BrowserError} when no page is open, the tab id is unknown, or the tab's session is gone.
+   */
+  async dispatchKey(params: KeyDispatchParams, tabId?: string): Promise<void> {
+    if (params.key.trim() === '') throw new BrowserError('bad-key', 'key must not be empty')
+    await this.withLiveTab(tabId, async tab => {
+      const client = await this.requireClient()
+      const derived = virtualKeyCode(params.key)
+      // A keyDown is a deliberate act; the matching keyUp is not a second one, and
+      // counting it would double the window for a single press. Modifier keys are
+      // excluded because Ctrl/Shift/Alt going down is not a request for anything —
+      // they are held through other input, which stamps the window itself.
+      if (params.type === 'keyDown' && !MODIFIER_KEYS.has(params.key)) this.noteUserInput()
+      await client.send('Input.dispatchKeyEvent', {
+        type: params.type,
+        key: params.key,
+        code: params.code ?? params.key,
+        ...(params.text === undefined ? {} : { text: params.text }),
+        windowsVirtualKeyCode: params.windowsVirtualKeyCode ?? derived,
+        nativeVirtualKeyCode: params.nativeVirtualKeyCode ?? derived,
+        ...(params.modifiers === undefined ? {} : { modifiers: params.modifiers }),
+        ...(params.commands === undefined ? {} : { commands: [...params.commands] }),
+      }, tab.sessionId)
+    })
+  }
+
+  /**
+   * Drive the page's input-method composition: compose, commit or cancel.
+   *
+   * This is what makes typing Chinese (or Japanese, Korean, or anything else that
+   * composes) work at all through a mirrored view. Without it a user's IME still
+   * opens its candidate window — that window belongs to the OS and cannot be
+   * mirrored — but the text being composed never reaches the page, so the user
+   * picks a candidate and nothing appears in the box. `Input.dispatchKeyEvent`
+   * cannot express this: composition is not a keystroke.
+   *
+   * The three CDP sequences below were each measured against this project's
+   * Chrome, on a page recording every composition and input event, and each is
+   * the one that actually produced the right events:
+   *
+   * - **update** — `Input.imeSetComposition`: the page receives
+   *   `compositionstart` then `compositionupdate`/`input` per call, with the
+   *   composed text visible in the field.
+   * - **commit** — an empty `imeSetComposition` followed by `Input.insertText`:
+   *   the page receives `compositionend`, then a final non-composing `input`
+   *   carrying the chosen text, and the field holds it.
+   * - **cancel** — an empty `imeSetComposition` and nothing after it: the page
+   *   receives `compositionend` and the composed text is discarded.
+   *
+   * The client mirrors what the page renders, so the composed text appears in the
+   * live picture; the candidate list itself stays on the OS screen above the
+   * window, which is a property of input methods rather than something this
+   * plugin can fix.
+   *
+   * A dead session is deliberately NOT swallowed; see {@link dispatchMouse}.
+   * @param params - what the IME is doing; see {@link CompositionParams}.
+   * @param tabId - optional explicit tab id.
+   * @returns void.
+   * @throws {BrowserError} when no page is open, the tab id is unknown, or the tab's session is gone.
+   */
+  /**
+ * Measure what the page thinks its own geometry is.
+ *
+ * Two sources, because neither knows everything: CDP reports the layout viewport
+ * (the width the page lays out in, which excludes the scrollbar gutter the frame
+ * still shows), and the page reports how wide it wants to be
+ * (`documentElement.scrollWidth`). A frame's own dimensions answer neither — they
+ * are `innerWidth`, which includes the scrollbar, and they say nothing at all
+ * about a page that overflows horizontally.
+ *
+ * Reported as numbers only. What to DO about a page that needs 960px in a 526px
+ * layout viewport is the client's decision, and the Host deliberately does not
+ * widen anything itself: two places deciding that would end in a fight.
+ * @param tabId - optional explicit tab id.
+ * @returns the page's geometry, or undefined when the page could not be asked.
+ * @throws {BrowserError} when no page is open or the tab id is unknown.
+ */
+async measureViewport(tabId?: string): Promise<PageViewportFacts | undefined> {
+  return await this.withLiveTab(tabId, async tab => {
+    const client = await this.requireClient()
+    const metrics = await client.sendObject('Page.getLayoutMetrics', {}, tab.sessionId).catch((error: unknown) => {
+      // A dead session must not be mistaken for a missing measurement; metrics are
+      // best-effort in general but this one is how the healing path stays honest.
+      if (isDeadSessionError(error)) throw error
+      return undefined
+    })
+    const layout = (metrics as { cssLayoutViewport?: { clientWidth?: unknown, clientHeight?: unknown } } | undefined)?.cssLayoutViewport
+    const layoutWidth = typeof layout?.clientWidth === 'number' && Number.isFinite(layout.clientWidth) ? layout.clientWidth : undefined
+    const layoutHeight = typeof layout?.clientHeight === 'number' && Number.isFinite(layout.clientHeight) ? layout.clientHeight : undefined
+    const raw = await this.evaluate(client, tab.sessionId, PAGE_VIEWPORT_EXPRESSION, []).catch(() => undefined) as { clientWidth?: unknown, contentWidth?: unknown } | undefined
+    const clientWidth = typeof raw?.clientWidth === 'number' && Number.isFinite(raw.clientWidth) ? raw.clientWidth : layoutWidth
+    const contentWidth = typeof raw?.contentWidth === 'number' && Number.isFinite(raw.contentWidth) ? raw.contentWidth : clientWidth
+    // Both halves are needed: without the layout viewport there is no frame-wide
+    // geometry to report at all, and a content width with no layout width would be
+    // a number the client cannot place.
+    if (layoutWidth === undefined || clientWidth === undefined) return undefined
+    return {
+      layoutWidth,
+      layoutHeight: layoutHeight ?? 0,
+      clientWidth,
+      contentWidth: contentWidth ?? clientWidth,
+    }
+  })
+}
+
+async setComposition(params: CompositionParams, tabId?: string): Promise<void> {
+    await this.withLiveTab(tabId, async tab => {
+      const client = await this.requireClient()
+      // Typed text is input like any other, and a form's submit handler is a
+      // perfectly ordinary place for a `window.open`. Only a commit counts:
+      // an in-progress composition is not yet the user's decision.
+      if (params.action === 'commit') this.noteUserInput()
+      // Offsets are clamped to the composed text rather than trusted: Chrome
+      // asserts on an out-of-range selection, and a bad caret from a client
+      // message should not take the page down.
+      const text = params.text ?? ''
+      const start = clampCompositionOffset(params.selectionStart, text.length)
+      // The END is clamped against the text, not against the start: a forward
+      // selection legitimately ends after it begins, and clamping it to the
+      // start would silently turn "select these two characters" into a caret.
+      const end = params.selectionEnd === undefined ? start : clampCompositionOffset(params.selectionEnd, text.length)
+      if (params.action === 'commit') {
+        await client.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 }, tab.sessionId)
+        // An empty commit would otherwise insert an empty string; skipping it
+        // keeps "the user picked nothing" from costing a spurious input event.
+        if (text === '') return
+        await client.send('Input.insertText', { text }, tab.sessionId)
+        return
+      }
+      const cancelled = params.action === 'cancel'
+      await client.send('Input.imeSetComposition', {
+        text: cancelled ? '' : text,
+        selectionStart: cancelled ? 0 : start,
+        selectionEnd: cancelled ? 0 : end,
+      }, tab.sessionId)
+    })
+  }
+
+  /**
+   * Override the tab's device metrics, or clear the override when given nothing.
+   *
+   * A screencast frame is capped in PIXELS, so the only way to stop Chrome
+   * encoding a 2560x1440 page for a 320-pixel-wide sidebar is to make the page
+   * itself that small: the live view resizes the viewport it mirrors rather than
+   * resizing the picture afterwards, which is why this is a driver operation and
+   * not something the transport layer can fake.
+   *
+   * The request is clamped into {@link clampViewportSize} before it reaches
+   * Chrome, because this value arrives from a client message: an unbounded one
+   * either renders an unusable page or is rejected outright, and the live view
+   * would lose every frame with no clue why.
+   *
+   * A failure is reported, never swallowed: it surfaces as a {@link BrowserError}
+   * (with the dead-session case re-thrown untouched so {@link withLiveTab} can
+   * heal it) and it is never fatal to a screencast that is already running —
+   * an emulation refusal costs resolution, not the picture.
+   * @param size - the viewport to force, or undefined to clear the override.
+   * @param tabId - optional explicit tab id.
+   * @returns void.
+   * @throws {BrowserError} when no page is open or Chrome refuses the emulation command.
+   */
+  async setDeviceMetrics(size: { width: number, height: number, deviceScaleFactor?: number } | undefined, tabId?: string): Promise<void> {
+    await this.withLiveTab(tabId, async tab => {
+      const client = await this.requireClient()
+      if (size === undefined) {
+        // Scrollbars first, then the override. The two are cleared together
+        // because they were applied together, and leaving the bars hidden on a
+        // page the user is about to look at in their own window would be this
+        // plugin quietly changing a browser that is no longer being mirrored.
+        await this.sendEmulation(client, tab.sessionId, 'Emulation.setScrollbarsHidden', { hidden: false }).catch(() => undefined)
+        await this.sendEmulation(client, tab.sessionId, 'Emulation.clearDeviceMetricsOverride', {})
+        this.emulatedMetrics.delete(tab.sessionId)
+        return
+      }
+      const clamped = clampViewportSize(size)
+      // The page's scrollbars are hidden, and this must be sent BEFORE the
+      // metrics override — measured: applying it after an override already in
+      // force has no effect at all (the gutter stayed at 15px), while applying it
+      // first removes it cleanly, and any later override picks the setting up.
+      //
+      // Two user-visible defects go away with the gutter, and both are the same
+      // 15 pixels.
+      //
+      // **The bars appearing and disappearing.** A scrollbar is a WINDOW widget;
+      // a mirrored picture is not a window. Measured on this Chrome with a
+      // 100vw-wide element — which is what most sites have — the vertical bar
+      // takes 15px out of the viewport, which makes the 100vw element 15px wider
+      // than the space left for it, which produces a HORIZONTAL bar, which
+      // consumes another 15px. Whether that second bar is painted flips on a
+      // one-pixel change of the emulated width, so dragging the sidebar made the
+      // bars blink in and out with no rule the user could see.
+      //
+      // **The 15px of layout the picture spends on nothing.** The panel is
+      // scrolled with the wheel, which the surface forwards itself, so a
+      // scrollbar in the mirrored page is furniture nobody can use: it cannot be
+      // dragged (the panel would have to synthesise a drag on it and the Host
+      // would have to keep up), and it takes its width away from the page.
+      //
+      // What this does NOT break: a page that is genuinely wider than the
+      // viewport still reports its overflow, so the mirror's widening feature
+      // still fires. Measured with the bars hidden: a 1400px document in a 564px
+      // viewport reported 836px of overflow, against a 24px report threshold.
+      await this.sendEmulation(client, tab.sessionId, 'Emulation.setScrollbarsHidden', { hidden: true })
+      await this.sendEmulation(client, tab.sessionId, 'Emulation.setDeviceMetricsOverride', {
+        width: clamped.width,
+        height: clamped.height,
+        deviceScaleFactor: clamped.deviceScaleFactor,
+        // Mobile is deliberately false: the sidebar mirrors a desktop window, and
+        // a mobile override would rewrite the page's viewport meta and reflow
+        // every modern site into its phone layout.
+        mobile: false,
+      })
+      // Recorded AFTER Chrome accepted it, so a refused override cannot leave the
+      // driver sizing frame caps against a page that is not emulated at all.
+      this.emulatedMetrics.set(tab.sessionId, clamped)
+    })
+  }
+
+  /**
+   * Send one Emulation command, translating a refusal into a reportable error.
+   * @param client - the CDP client.
+   * @param sessionId - the tab's flat-mode session id.
+   * @param method - the Emulation command to send.
+   * @param params - the command's parameters.
+   * @throws {BrowserError} when Chrome refuses, unless the session is dead (re-thrown for healing).
+   */
+  private async sendEmulation(client: CdpClient, sessionId: string, method: string, params: Record<string, unknown>): Promise<void> {
+    try {
+      await client.send(method, params, sessionId)
+    } catch (error) {
+      // Same rule as `captureOnTab`: a dead session is not a refused override,
+      // and converting it into one hides it from the healing path.
+      if (isDeadSessionError(error)) throw error
+      throw new BrowserError('emulation-failed', messageOf(error))
+    }
+  }
+
+  /**
    * Extract the page's readable text, optionally with a structure inventory.
    *
    * Uses `document.body.innerText` (the rendered, visible text) rather than
@@ -1301,7 +2858,7 @@ export class BrowserDriver {
     const cap = Math.min(Math.max(options.maxChars ?? DEFAULT_MAX_CHARS, 200), MAX_TEXT_CEILING)
     return await this.withLiveTab(tabId, async tab => {
       const client = await this.requireClient()
-      const raw = await this.evaluate(client, tab.sessionId, EXTRACT_TEXT_EXPRESSION, [cap, options.includeInventory === true])
+      const raw = await this.evaluate(client, tab.sessionId, EXTRACT_TEXT_EXPRESSION, [cap, options.includeInventory === true, options.fromEnd === true])
       if (typeof raw !== 'object' || raw === null) throw new BrowserError('extract-failed', 'the page returned an unreadable text extraction')
       const extracted = raw as { title?: unknown, url?: unknown, text?: unknown, truncated?: unknown, inventory?: unknown }
       return {
@@ -1394,6 +2951,219 @@ export class BrowserDriver {
   }
 
   /**
+   * Begin pushing screencast frames for one tab.
+   *
+   * This is what makes the sidebar's live view cheap. The alternative the
+   * plugin used to ship — capture a full-resolution PNG on a timer and compare
+   * the bytes — pays on every tick whether or not anything moved, and a modern
+   * page's PNG is megabytes. CDP's screencast inverts that: Chrome encodes a
+   * frame only when the page actually changes, and it pushes it as JPEG; the
+   * Host acknowledges each frame, which is what tells Chrome to produce the
+   * next one. An idle page therefore costs nothing at all, and a busy one costs
+   * exactly what it is worth showing.
+   *
+   * One screencast is held at a time, per tab. Calling this twice for the same
+   * tab restarts Chrome's encoder instead of stacking: the tab's entry is a
+   * single map value and the CDP subscription is made once, so a caller that
+   * restarts on a tab switch cannot end up delivering each frame twice.
+   *
+   * Frames are delivered to listeners registered with
+   * {@link BrowserDriver.onScreencastFrame}; this method only starts the flow.
+   *
+   * `maxWidth`/`maxHeight` are treated as a request with a floor, not a command:
+   * when the tab is emulated, any cap below the page's DEVICE size is raised to
+   * it, because such a cap makes Chrome downsample the very picture the device
+   * ratio exists to sharpen. See {@link screencastSizeFloor}.
+   * @param options - encoder format and bounds; JPEG by default.
+   * @param tabId - optional explicit tab id, defaulting to the selected tab.
+   * @returns void.
+   * @throws {BrowserError} when no page is open or Chrome refuses to start the screencast.
+   */
+  async startScreencast(options: ScreencastOptions = {}, tabId?: string): Promise<void> {
+    await this.withLiveTab(tabId, async tab => {
+      const client = await this.requireClient()
+      // Subscribe BEFORE the command is answered: Chrome is allowed to push the
+      // first frame immediately, and a frame that arrives with no listener is a
+      // frame the transport will never see again (the ack flow moves on).
+      this.subscribeScreencastFrames(client)
+      const floor = screencastSizeFloor(this.emulatedMetrics.get(tab.sessionId), this.effectiveDeviceScaleFactor())
+      await client.send('Page.startScreencast', screencastParams(options, floor), tab.sessionId)
+      this.screencastTabs.set(tab.id, tab.sessionId)
+    })
+  }
+
+  /**
+   * Stop the screencast on one tab and release its share of the subscription.
+   *
+   * Local bookkeeping is released FIRST, so a command that cannot be answered
+   * still leaves the driver believing nothing is streaming: a driver that kept
+   * believing otherwise would never re-arm the CDP subscription for the next tab.
+   *
+   * Deliberately NOT routed through {@link withLiveTab}: healing would retry the
+   * stop against whatever tab became live, i.e. stop *that* page's screencast in
+   * response to a request about a different one. There is nothing to heal here —
+   * a dead session takes its screencast with it — so a dead session is reported
+   * as-is instead.
+   * @param tabId - optional explicit tab id, defaulting to the selected tab.
+   * @returns void.
+   * @throws {BrowserError} when no page is open or the tab id is unknown.
+   */
+  async stopScreencast(tabId?: string): Promise<void> {
+    await this.withOrderedStop(tabId)
+  }
+
+  /**
+   * Stop one tab's screencast, dispatching the command before yielding.
+   *
+   * ORDERING IS THE POINT, and it is why this is separate from the ordinary
+   * await-friendly path. A gateway that swaps screencast sources stops the
+   * outgoing one and starts the replacement without awaiting either, so a stop
+   * that waits for anything before it reaches the socket can be overtaken: the
+   * replacement's `Page.startScreencast` is written first, and the outgoing
+   * source's `Page.stopScreencast` then cancels the stream the replacement just
+   * opened. The symptom is a live view that receives nothing at all, with no
+   * error anywhere - the commands all succeeded, in the wrong order.
+   *
+   * So everything before `client.send` here is synchronous: the tab lookup, the
+   * local release, and the connection check. `CdpClient.send` writes to the
+   * socket in the same tick, and Chrome processes commands per session in the
+   * order it receives them, which makes "stop first, then start" true by
+   * construction rather than by timing.
+   * @param tabId - optional explicit tab id, defaulting to the selected tab.
+   * @returns a promise for Chrome's acknowledgement; the command has already been
+   * written by the time this is returned.
+   * @throws {BrowserError} when no page is open, the tab id is unknown, or the browser is not attached.
+   */
+  async withOrderedStop(tabId?: string): Promise<void> {
+    const tab = this.resolveTabNow(tabId)
+    if (tab === undefined) throw new BrowserError('no-tab', 'there is no page open; open one first')
+    this.releaseScreencast(tab.id)
+    const client = this.client
+    if (client === undefined || !client.isOpen) throw new BrowserError('not-attached', 'the side browser is not connected to Chrome')
+    await client.send('Page.stopScreencast', {}, tab.sessionId)
+  }
+
+  /**
+   * Subscribe to every pushed frame, from any tab, tagged with that tab's id.
+   *
+   * The registration is a plain listener set rather than a replacement for the
+   * CDP client's own `on`: several independent consumers can watch the live view
+   * (the WebSocket transport, the agent's "what does the user see" probe), and
+   * one of them unsubscribing must not blind the others. A frame for a tab that
+   * is not streaming is not delivered at all, so a late push from a page the
+   * user has moved on from cannot overwrite what they are looking at.
+   * @param listener - called for each frame with the tab it came from.
+   * @returns a disposer removing this listener; safe to call more than once.
+   */
+  onScreencastFrame(listener: ScreencastFrameListener): () => void {
+    this.screencastListeners.add(listener)
+    return () => {
+      this.screencastListeners.delete(listener)
+    }
+  }
+
+  /**
+   * Make sure exactly one CDP `Page.screencastFrame` subscription exists.
+   *
+   * The handler is bound to the client that installed it, because the ack has to
+   * go back over the same connection the frame arrived on; a driver that
+   * reattached to a new browser therefore re-subscribes, which is why the
+   * `launch`/`shutdownBrowser` paths clear this.
+   * @param client - the attached client to subscribe on.
+   */
+  private subscribeScreencastFrames(client: CdpClient): void {
+    if (this.unsubscribeScreencast !== undefined) return
+    const bound = client
+    this.unsubscribeScreencast = client.on('Page.screencastFrame', event => {
+      this.handleScreencastFrame(bound, event)
+    })
+  }
+
+  /**
+   * Acknowledge one pushed frame and fan it out to the listeners.
+   *
+   * The ack is issued first and NOT awaited. Chrome stops producing frames until
+   * the previous one is acknowledged, so the ack is what keeps the stream
+   * flowing — but waiting for the round trip before delivering the frame would
+   * put every consumer's work in the critical path of the next frame, which is
+   * the opposite of what a push-based transport is for.
+   *
+   * Every frame is acknowledged, including one for a tab that has stopped
+   * streaming: an unacknowledged frame leaves Chrome's encoder wedged, and
+   * answering a stray frame costs nothing.
+   * @param client - the client the frame arrived on.
+   * @param event - the `Page.screencastFrame` event envelope.
+   */
+  private handleScreencastFrame(client: CdpClient, event: CdpEvent): void {
+    const params = event.params as { data?: unknown, sessionId?: unknown, metadata?: unknown }
+    // Chrome's frame id is a NUMBER and lives in `params`; the flat-mode session
+    // id is a STRING on the envelope. Reading the wrong one acks a session that
+    // does not exist, which stalls Chrome's encoder permanently.
+    const frameId = typeof params.sessionId === 'number' ? params.sessionId : undefined
+    if (frameId !== undefined) {
+      // Fire and forget: a failed ack is reported by Chrome as a stalled stream
+      // on the NEXT start, and retrying it here would delay this frame for every
+      // consumer to accommodate a failure that self-recovers.
+      void client.send('Page.screencastFrameAck', { sessionId: frameId }, event.sessionId).catch(() => undefined)
+    }
+    if (event.sessionId === undefined) return
+    const tab = this.findBySessionId(event.sessionId)
+    if (tab === undefined || this.screencastTabs.get(tab.id) !== event.sessionId) return
+    if (typeof params.data !== 'string' || params.data === '') return
+    const frame: ScreencastFrameEvent = { data: params.data, sessionId: frameId ?? 0, metadata: readScreencastMetadata(params.metadata) }
+    for (const listener of [...this.screencastListeners]) {
+      try {
+        listener(frame, tab.id)
+      } catch (error) {
+        // One consumer's failure must not stop the others from seeing this
+        // frame, nor leave the ack above undone for the next one.
+        console.warn('[dsh-sidebrowser] a screencast listener threw:', error)
+      }
+    }
+  }
+
+  /**
+   * Forget one tab's screencast, and the shared subscription once the last one goes.
+   *
+   * Bookkeeping only — the caller has already asked Chrome to stop, or the tab
+   * is gone and there is nothing left to address a command at.
+   * @param tabId - the tab to forget.
+   */
+  private releaseScreencast(tabId: string): void {
+    this.screencastTabs.delete(tabId)
+    if (this.screencastTabs.size > 0) return
+    this.unsubscribeScreencast?.()
+    this.unsubscribeScreencast = undefined
+  }
+
+  /**
+   * Drop every screencast, including the CDP subscription.
+   *
+   * Called wherever the CDP connection itself is replaced or closed: the
+   * subscription belongs to a socket that is going away, and the tabs it described
+   * were cleared with it.
+   */
+  private resetScreencasts(): void {
+    this.unsubscribeScreencast?.()
+    this.unsubscribeScreencast = undefined
+    this.screencastTabs.clear()
+  }
+
+  /**
+   * Find a tracked tab by its flat-mode CDP session id.
+   *
+   * Frames arrive addressed at a session, and the plugin addresses tabs by id;
+   * this is the only place that translation happens, so a frame is attributed to
+   * exactly one tab by exactly one rule.
+   * @param sessionId - the flat-mode session id from the event envelope.
+   * @returns the tracked tab, or undefined when that session is not tracked.
+   */
+  private findBySessionId(sessionId: string): BrowserTabInfo | undefined {
+    for (const tab of this.tabs.values()) if (tab.sessionId === sessionId) return tab
+    return undefined
+  }
+
+  /**
    * Resolve a target tab, erroring clearly when the browser has no page.
    * @param tabId - optional explicit tab id.
    * @returns a live tab.
@@ -1479,7 +3249,9 @@ export class BrowserDriver {
     this.tabs.clear()
     this.tabCreationOrder.clear()
     this.globalObjectIds.clear()
+    this.emulatedMetrics.clear()
     this.selectedTabId = undefined
+    this.resetScreencasts()
     this.client?.dispose()
     this.client = undefined
     const child = this.process
@@ -1503,6 +3275,19 @@ export class BrowserDriver {
     if (this.disposed) return
     this.disposed = true
     await this.shutdownBrowser()
+    // Settle the level before dropping the listeners. A restart can still be in
+    // flight when the plugin is switched off, and its `finally` may not run for
+    // the rest of the launch budget - which would leave a state route reporting
+    // "adjusting resolution" for a browser that no longer exists. The browser is
+    // gone, so nothing is restarting: false is the truth here, not a convenience.
+    if (this.restarting) {
+      this.restarting = false
+      for (const listener of [...this.restartListeners]) this.notifyRestart(listener, false)
+    }
+    // Consumers are dropped with the driver, unlike the frame listeners (which
+    // belong to a tab): there is nothing left to report a restart about, and a
+    // retained callback would hold whatever is watching it alive.
+    this.restartListeners.clear()
   }
 }
 
@@ -1572,14 +3357,20 @@ const FOCUS_HELPER_EXPRESSION = `function (selector) {
 
 /**
  * A constructed page function extracting rendered text and an optional
- * structure inventory. `cap` and `includeInventory` arrive as serialized
- * positional arguments.
+ * structure inventory. `cap`, `includeInventory` and `fromEnd` arrive as
+ * serialized positional arguments.
  */
-const EXTRACT_TEXT_EXPRESSION = `function (cap, includeInventory) {
+const EXTRACT_TEXT_EXPRESSION = `function (cap, includeInventory, fromEnd) {
   const body = document.body;
   const full = body ? body.innerText : '';
   const truncated = full.length > cap;
-  const text = truncated ? full.slice(0, cap) : full;
+  // Which end survives the cap is not cosmetic. \`body.innerText\` is in document
+  // order, so cutting the tail off a chat page keeps the greeting and drops the
+  // message that was just sent — and every reader of this text (the panel's own
+  // send verification, the DeepSeek bridge looking for the newest turn) is
+  // asking about the BOTTOM of the page. \`fromEnd\` is how a caller that is
+  // asking about the newest content says so.
+  const text = !truncated ? full : (fromEnd ? full.slice(full.length - cap) : full.slice(0, cap));
   const result = { title: document.title, url: location.href, text, truncated };
   if (includeInventory) {
     const headings = Array.from(document.querySelectorAll('h1,h2,h3')).slice(0, 20).map(h => (h.innerText || '').trim()).filter(Boolean);
@@ -1600,8 +3391,72 @@ const EXTRACT_TEXT_EXPRESSION = `function (cap, includeInventory) {
 }`
 
 /**
- * Map a key name to a Windows virtual key code for `Input.dispatchKeyEvent`.
+ * Normalise a page's computed cursor into something a panel can apply directly.
  *
+ * `auto` is the one that matters: the browser decides it per element (text over
+ * selectable text, a resize handle over a splitter, the default arrow elsewhere),
+ * and a panel that received the literal `auto` would hand it straight to CSS,
+ * where it means "let the panel decide" — so the panel's own arrow would win over
+ * the page's, which is the thing this query exists to fix. An empty or missing
+ * value is the same case.
+ * @param value - the computed value.
+ * @returns a CSS cursor keyword safe to apply on the panel.
+ */
+function normalizeCursor(value: string): string {
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed === 'auto') return 'default'
+  return trimmed
+}
+
+/**
+ * A constructed page function reporting how wide the page wants to be.
+ *
+ * `clientWidth` and `scrollWidth` look almost the same and are not: the first is
+ * what the page has, the second is what it needs. The layout viewport comes from
+ * CDP instead, because only the protocol knows it — the page cannot see the part
+ * of itself its own scrollbar took.
+ */
+const PAGE_VIEWPORT_EXPRESSION = `function () {
+  const root = document.documentElement;
+  return {
+    clientWidth: root.clientWidth,
+    contentWidth: Math.max(root.scrollWidth, root.clientWidth),
+  };
+}`
+
+/**
+ * A constructed page function returning the CSS cursor under a viewport point.
+ *
+ * `elementFromPoint` rather than anything that follows the pointer: the panel
+ * mirrors a picture, so the question is "what would the page show if the pointer
+ * were here", which is exactly what hit-testing the page answers. The coordinates
+ * arrive as serialised positional arguments, so no caller value is ever source.
+ */
+const CURSOR_AT_EXPRESSION = `function (x, y) {
+  const el = document.elementFromPoint(x, y);
+  if (!el) return 'default';
+  const value = getComputedStyle(el).cursor;
+  return typeof value === 'string' ? value : 'default';
+}`
+
+/**
+ * Clamp a composition caret offset into the composed text.
+ *
+ * A missing offset means "the end of what has been composed", which is what an
+ * IME reports while the user is still typing; an out-of-range one is clamped
+ * rather than refused, because it is a caret derived from a client message and
+ * refusing it would drop the whole composition.
+ * @param offset - the requested offset, if any.
+ * @param length - the composed text's length.
+ * @returns a usable offset.
+ */
+function clampCompositionOffset(offset: number | undefined, length: number): number {
+  if (offset === undefined || !Number.isFinite(offset)) return length
+  return Math.min(Math.max(Math.round(offset), 0), length)
+}
+
+/**
+ * Map a key name to a Windows virtual key code for `Input.dispatchKeyEvent`.
  * CDP needs the numeric code for the page's key handlers to recognise the key.
  * Only the keys this plugin actually sends are mapped; anything else falls back
  * to a benign code that still delivers the `key` string.
@@ -1627,3 +3482,6 @@ function virtualKeyCode(key: string): number {
   }
   return map[key] ?? 0
 }
+
+
+

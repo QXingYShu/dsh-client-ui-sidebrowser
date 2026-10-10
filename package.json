@@ -87,8 +87,19 @@
     "test:watch": "vitest",
     "verify:bundle": "node scripts/verify-client-bundle.mjs",
     "verify:real": "node --experimental-transform-types scripts/verify-real-browser.mjs",
+    "verify:deepseek-web": "node --experimental-transform-types scripts/verify-deepseek-web.mjs",
+    "verify:live": "node --experimental-transform-types scripts/verify-live-socket.mjs",
+    "verify:live:fetch": "node --experimental-transform-types scripts/verify-live-fetch.mjs",
+    "verify:live:quality": "node --experimental-transform-types scripts/verify-live-quality.mjs",
+    "verify:live:aspect": "node --experimental-transform-types scripts/verify-live-aspect.mjs",
+    "verify:live:flicker": "node --experimental-transform-types scripts/verify-live-flicker.mjs",
+    "verify:live:latency": "node --experimental-transform-types scripts/verify-live-latency.mjs",
+    "verify:live:tabs": "node --experimental-transform-types scripts/verify-live-tabs.mjs",
+    "verify:ime": "node --experimental-transform-types scripts/verify-ime-pipeline.mjs",
+    "verify:ime:uplink": "node --experimental-transform-types scripts/verify-ime-uplink.mjs",
     "prepare": "tsdown",
-    "prepack": "pnpm run build"
+    "prepack": "pnpm run build",
+    "verify:live:streaming": "node scripts/verify-live-streaming.mjs"
   },
   "keywords": [
     "deepseek-harness",

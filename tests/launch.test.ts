@@ -16,6 +16,9 @@
  */
 
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const spawned: Array<{ executable: string, args: string[] }> = []
@@ -45,9 +48,19 @@ const { spawn } = await import('node:child_process')
 /** Drivers created by this file, disposed after every case. */
 const created: Array<{ dispose: () => Promise<void> }> = []
 
+/**
+ * Temp profile directories this file created, removed after every case.
+ *
+ * The driver makes the profile directory before it spawns, and the spawn here is
+ * mocked, so nothing else would ever clean it up. A pid-derived name (what this
+ * used to build) left one empty directory behind per run forever.
+ */
+const tempDirs: string[] = []
+
 afterEach(async () => {
   vi.restoreAllMocks()
   for (const driver of created.splice(0)) await driver.dispose()
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
 describe('launch: a spawn failure becomes a refusal, not a crash', () => {
@@ -55,10 +68,12 @@ describe('launch: a spawn failure becomes a refusal, not a crash', () => {
     // `process.execPath` exists and is executable on every machine, so the
     // driver's own `access` probe passes and execution reaches `spawn` —
     // the exact gap where the unhandled error used to escape.
+    const userDataDir = mkdtempSync(join(tmpdir(), 'dsh-sidebrowser-launch-test-'))
+    tempDirs.push(userDataDir)
     const driver = new BrowserDriver({
       executablePath: process.execPath,
       port: 65_000 + Math.floor(Math.random() * 1000),
-      userDataDir: `${process.env.TMPDIR ?? process.env.TEMP ?? '/tmp'}/dsh-sidebrowser-launch-test-${process.pid}`,
+      userDataDir,
     })
     created.push(driver)
 

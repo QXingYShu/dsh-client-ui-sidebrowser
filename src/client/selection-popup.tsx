@@ -32,8 +32,45 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { SideBrowserApi } from './api.ts'
 import css from './sidebrowser.module.css'
 import { OWN_SURFACE_ATTRIBUTE, copyToClipboard, positionPopup, type DetectedSelection } from './selection.ts'
-import { askDeepSeekWeb, buildExplainPrompt, engineForSelection, translateSelection, type BridgeStage, type DeepSeekWebOutcome, type TranslationEngine, type TranslationOutcome } from './deepseek-web.ts'
+import { askDeepSeekWeb, buildExplainPrompt, engineForSelection, translateSelection, type BridgeStage, type DeepSeekWebOutcome, type TranslationEngine, type TranslationNote, type TranslationOutcome } from './deepseek-web.ts'
+import { readEffectiveSettings } from './settings-card.tsx'
 import { t } from './locales.ts'
+
+/**
+ * How the popup asks for the right column to be revealed.
+ *
+ * Registered by `apply` rather than imported, for the same reason the settings
+ * feed is: the module that renders this popup also renders it, so reaching for
+ * it directly would be an import cycle between two files that are otherwise
+ * unrelated. A no-op until it is registered, which is exactly right for a
+ * plugin whose surfaces are mounted before their actions exist.
+ */
+let revealHandler: (() => void) | undefined
+
+/**
+ * Install the callback that opens this plugin's tab — and with it the column.
+ * @param handler - the reveal callback, or undefined to remove it.
+ */
+export function setRevealHandler(handler: (() => void) | undefined): void {
+  revealHandler = handler
+}
+
+/**
+ * Ask for the right column to be revealed, if the user wants that.
+ *
+ * Both of this popup's page-backed actions end up *in the sidebar browser*: a
+ * translation opens its site there, and an explanation drives the DeepSeek page
+ * there and reads the answer back. Revealing is therefore not a nicety — with
+ * the column collapsed, a translation that succeeded leaves the user looking at
+ * an empty sidebar with no idea where the result went, and a failure like "you
+ * need to log in first" is only fixable on a page they cannot see.
+ *
+ * @param autoReveal - the stored preference; undefined means the default, which
+ *   is on, because a user who wants the sidebar to stay put says so once.
+ */
+export function maybeRevealSideBrowser(autoReveal?: boolean): void {
+  if (autoReveal ?? readEffectiveSettings().autoReveal) revealHandler?.()
+}
 
 /** Props the popup renders from. */
 export interface SelectionPopupProps {
@@ -133,6 +170,12 @@ export function SelectionPopup(props: SelectionPopupProps): React.ReactElement |
   }, [onClose])
 
   const explain = useCallback(async (): Promise<void> => {
+    // Before anything is awaited, and unconditionally on outcome: the click is
+    // the user's statement that they want to see this, and every way this can
+    // end — an answer, a login they have to complete, a page that moved — wants
+    // the column open. Revealing only on success would hide exactly the case
+    // where the user most needs to look.
+    maybeRevealSideBrowser()
     setActivity({ kind: 'explaining', stage: t('dsweb.opening') })
     setError(undefined)
     setWarning(undefined)
@@ -177,10 +220,18 @@ export function SelectionPopup(props: SelectionPopupProps): React.ReactElement |
         ? t('dsweb.timeout', { seconds: String(Math.round(props.answerTimeoutMs / 1000)) })
         : t('dsweb.unavailable'))
     if (outcome.kind === 'login-required') setWarning(t('dsweb.loginRequired'))
-    if (outcome.kind === 'composer-missing') setWarning(t('dsweb.composerMissing'))
+    // The reason names what was actually tried — which selectors, in what order
+    // — and without it the warning says only that a box was not found, which
+    // leaves the user nothing to do except wonder whether it is their fault.
+    if (outcome.kind === 'composer-missing') setWarning(t('dsweb.composerMissingReason', { reason: outcome.reason }))
   }, [api, props.answerTimeoutMs, selection.kind, selection.text])
 
   const translate = useCallback(async (): Promise<void> => {
+    // Same reasoning as `explain`, and here it is sharper: the common success is
+    // an `opened` outcome — the site is now sitting in the sidebar browser and
+    // the result is *there*. With the column collapsed the user would be told
+    // "opened in the side browser" and see no side browser at all.
+    maybeRevealSideBrowser()
     // Resolve the engine here rather than inside translateSelection, so the
     // status line can name the site actually being used. With the setting on
     // `auto` that is 有道 for a single word and Bing for a sentence.
@@ -221,12 +272,40 @@ export function SelectionPopup(props: SelectionPopupProps): React.ReactElement |
       case 'opened':
         // The site is on screen in the sidebar browser and the Host's `/text`
         // route reads whole pages rather than one element, so there is nothing
-        // to extract here. Say plainly where the result is, and — when a
-        // fallback was tried and failed — say why, rather than showing an
-        // empty result box that looks like an empty translation.
-        setWarning(outcome.note === undefined
-          ? t('translate.siteResult', { engine: engine.name })
-          : t('translate.fallbackUsed', { engine: engine.name }))
+        // to extract here. Say plainly where the result is — and, when the site
+        // was passed over, which one and why.
+        //
+        // Branching on the note rather than folding every one of them into a
+        // single sentence is the whole point: "the site never opened" and "the
+        // site loaded and showed nothing" send the user to different places, and
+        // a message that names neither is a message that gets ignored.
+        if (outcome.note === undefined) {
+          setWarning(t('translate.siteResult', { engine: engine.name }))
+          return
+        }
+        // `site-moved` is its own sentence, and not a flavour of "fell back to
+        // DeepSeek": the translation site *did* open and the user *was* sent
+        // there — something then navigated the tab away. Telling them we fell
+        // back to DeepSeek would describe a decision that never happened, and
+        // send them looking for a translation that was never asked for.
+        if (outcome.note === 'site-moved') {
+          setWarning(t('translate.siteMoved', { engine: engine.name }))
+          return
+        }
+        setWarning(t(
+          outcome.note === 'site-unreachable'
+            ? 'translate.siteUnreachable'
+            : 'translate.siteBlank',
+          { engine: engine.name },
+        ))
+        // Both halves are worth saying, in both slots. `note` is why the
+        // translation site was passed over — the reason the page under the user
+        // changed — and `fallback` is why DeepSeek, which they are now looking
+        // at, produced nothing either. Reporting only the second half is what
+        // made the jump look arbitrary.
+        if (outcome.fallback !== undefined) {
+          setError(t('translate.fallbackFailed', { reason: fallbackReason(outcome.fallback, props.answerTimeoutMs) }))
+        }
         return
       case 'host-error':
         setError(t('translate.failed', { error: outcome.reason }))
@@ -314,6 +393,26 @@ export function SelectionPopup(props: SelectionPopupProps): React.ReactElement |
       </div>
     </div>
   )
+}
+
+/**
+ * One sentence saying why the DeepSeek fallback produced nothing.
+ *
+ * The three notes each already have a sentence written for them, written for
+ * exactly this moment — the user is looking at DeepSeek and nothing came back.
+ * Reusing them keeps one wording per problem instead of a second, thinner one
+ * here, and means a fix to either is a fix to both.
+ * @param note - why the fallback came back empty.
+ * @param timeoutMs - the deadline the caller gave the bridge.
+ * @returns the sentence to name as the reason.
+ */
+function fallbackReason(note: TranslationNote, timeoutMs: number): string {
+  if (note === 'login-required') return t('dsweb.loginRequired')
+  if (note === 'composer-missing') return t('dsweb.composerMissing')
+  if (note === 'timeout') return t('dsweb.timeout', { seconds: String(Math.round(timeoutMs / 1000)) })
+  // The site notes never reach here: they are what `note` carries, and this
+  // function is only asked about the *fallback's* trouble.
+  return t('dsweb.unavailable')
 }
 
 /**

@@ -17,8 +17,9 @@ State the load-bearing technical fact first, because it dictates the shape of th
 So this plugin **does not embed a webview in the GUI**. Instead:
 
 - The Host process **launches a real Chrome on your own machine**, with `--remote-debugging-port`, and drives it over the Chrome DevTools Protocol (CDP).
-- The right-sidebar tab is therefore a **remote control surface**: a live view of the browser's current page, a URL bar, back/forward/reload, a tab strip, and a page-text view.
-- That live view is an **image stream, not an embedded browser.** The panel polls the Host for a fresh screenshot on an interval; you steer the page with the URL bar and the navigation buttons, and the model steers it with the tools. The panel is not an interactive page — it is a picture of one, refreshed on a timer.
+- The right-sidebar tab is therefore a **remote control surface**: a live view of the browser's current page, a URL bar, back/forward/reload, a page-text toggle, and a tab strip.
+- That live view is a **screencast of the host Chrome, not an embedded browser.** The page still runs on the host — the cross-origin framing limit has not changed — but the picture is now Chrome's own `Page.startScreencast` JPEG frames pushed straight to the panel over a WebSocket, and **you can click, type and scroll on it directly**: your input goes back to the page as `Input.*` events.
+- The panel also reports how wide and tall it is, and the Host lays the page out at exactly that size with `Emulation.setDeviceMetricsOverride`. So the picture and the sidebar are the same shape at the same resolution: no letterboxing, and text rendered at the size it is read. Drag the sidebar and the picture follows. See [`docs/LIVE-VIEW.md`](docs/LIVE-VIEW.md).
 
 Several consequences, stated plainly:
 
@@ -46,9 +47,25 @@ If all you need is ordinary web browsing, the built-in tab may already be enough
 
 ## Features
 
-1. **A right-sidebar browser.** A tab beside your conversation (tab kind `sidebrowser-cdp`) opens the DeepSeek web app, Bing, 百度 translation, 有道 translation, or any http(s) URL. The panel provides: a live view, a URL bar (accepts a URL or a search term), back / forward / reload, a tab strip (new / close / switch), shortcut buttons, and a **page text** view. The live view is a polled screenshot fitted to the panel, not an interactive embed, and the panel holds a minimum height so a narrow sidebar shows a small page rather than nothing at all. The tab chip title follows the current page title.
+1. **A right-sidebar browser.** A tab beside your conversation (tab kind `sidebrowser-cdp`) opens the DeepSeek web app, Bing, 百度 translation, 有道 translation, or any http(s) URL. The panel provides: an interactive live view, a URL bar (accepts a URL or a search term), back / forward / reload, a typing strip, a page-text toggle, and a tab strip (new / close / switch). The live view is the host Chrome's screencast: **you can click, type and scroll on it directly**, and the page is laid out at the sidebar's real size, so there is no letterboxing and no blur; drag the sidebar and the picture follows. The panel also holds a minimum height so a narrow sidebar shows a small page rather than nothing at all. The tab chip title follows the current page title, and a long one is truncated with the full text on hover.
 2. **Agent tools.** The model in a session gets five `browser_*` tools to read the page, click, type, press keys, scroll, navigate, manage tabs and take screenshots. The tools and the sidebar **share one driver**: a page you opened by hand is the very page the model reads, and a page the model opened appears in your sidebar. `agentTools` in the settings turns this surface off on its own while leaving the sidebar intact.
 3. **A selected-text mini-popup.** Select any word or sentence in a conversation and a small box appears beside it: **AI explain** (through the DeepSeek web app, spending no API quota and using your web conversation history), **Translate** (a translation site, chosen by the shape of your selection — see below — and only falling back to the DeepSeek web page when the site renders nothing readable at all), and **Copy**. `selectionPopup` in the settings turns it off.
+
+### Typing on the panel: the typing strip
+
+The live view is a JPEG, so clicking into a field on the mirrored page puts the **real** keyboard focus on the panel's picture — which is not an editable element, and an input method editor composes only into something that is. Pressing `n`, `h`, `i` and `a-o` with an IME running therefore opened the OS candidate window and then produced nothing at all: the candidates appeared, the selection was made, and the characters never reached the page.
+
+The **typing strip** (⌨ in the toolbar) is the fix, and it is a real `<textarea>` in the DSH window. You type there, press **Enter** to insert the text into the page's focused field *and* submit it, **Shift+Enter** for a newline, or use the two buttons — **Insert** puts the text in and stops, **Send** puts it in and follows it with Enter. The strip reports whether the text actually landed, because a page that is a controlled input, or a page with nowhere to type, will quietly swallow it otherwise.
+
+**One thing that is inherent, not a fault.** The candidate window is drawn by the **operating system**, anchored to the caret in *this* window; the text is inserted into a page in *another* one. Those are not the same coordinate space, so while you are choosing candidates you cannot see where the text will land on the mirrored page. Composition works — commit, cancel and controlled inputs all verified against real Chrome — but the preview does not follow the remote caret, and nothing in this panel can make it. The same text is in the strip the whole time, which is what makes it tolerable.
+
+### What we have verified, and what we have not
+
+The `tests/` suite is **jsdom only** — `tests/helpers.ts` states the rule outright: *"No Chrome, no network."* A green unit suite therefore means the plumbing is right, not that the real world was exercised. Three rounds of this rework shipped a real defect on a green suite, which is why the live view now also has real-browser acceptance gates under `scripts/` — see [Verifying against a real browser](#verifying-against-a-real-browser).
+
+The distinction still matters for anything the gates do not cover: a claim about the live view, input or IME that is not in the gate list is asserted, not measured. Read [`docs/VERIFICATION.md`](docs/VERIFICATION.md) before trusting any such claim: it lists, item by item, what was measured in a real Chrome and what is only asserted.
+
+One inherent limitation, documented rather than hidden: the six live gates drive **headless Chrome with a fixed viewport** and can only check the Host's pipeline and the client's pure decision functions. They cannot see the pixels on the user's own screen, so a defect that exists only in a real sidebar's exact layout — the widened-layout legibility trade-off described under [Configuration](#configuration) — is out of their reach.
 
 ---
 
@@ -194,13 +211,20 @@ The Host-side `Config` in `src/index.ts` is the single source of truth for these
 | `captureIntervalMs` | number | `1000` | Capture interval in **milliseconds**, 250–10000. |
 | `captureScale` | number | `0.5` | Screenshot downsample factor, 0.2–1. |
 | `selectionPopup` | boolean | `true` | Whether the selection mini-popup appears. Real: turn it off and no box appears beside your selection. |
+| `autoReveal` | boolean | `true` | Whether the right sidebar expands itself. Pressing Translate or AI explain, and the model driving the page with its `browser_*` tools, both bring the side browser into view; with this off the sidebar appears only when you open it yourself. **The switch beside the bottom-left button controls it directly**, and the settings card edits the same field. |
 | `agentTools` | boolean | `true` | Whether the `browser_*` tools are registered. Real: turn it off and the model loses browser control while the sidebar keeps working — exactly the "I want the browser but not model control" case. |
 | `defaultUrl` | string | `https://chat.deepseek.com/` | The address a fresh tab opens. Must be http(s). |
-| `shortcuts` | string | `''` | Quick-launch shortcuts, one `name url` per line. |
+| `shortcuts` | string | `''` | Quick-launch shortcuts, one `name url` per line. **Kept, but no longer rendered**: the shortcut buttons were removed from the panel at the user's request, and the field stays so a value you have already entered does not disappear from your settings. Type a URL into the panel's address bar instead — it takes a bare domain or a search term. |
 | `targetLanguage` | string | `zh-Hans` | Target language for the translation action, as a BCP 47 tag. |
 | `translationEngine` | string | `auto` | Which translation site **Translate** prefers. `auto` is not one site: a single word goes to 有道词典 and a sentence to Bing 翻译. `youdao` / `bing` / `baidu` pin one site for every selection. |
 
 **The interval's unit trap.** The Host stores `captureIntervalMs` in **milliseconds**; the settings card displays and edits **seconds**. The card converts at its own two boundaries so no other code has to know — but if you edit `settings.yaml` by hand, you are writing milliseconds.
+
+**The widening trade-off: why a page can be laid out wider than the sidebar.** A narrow sidebar is narrower than some sites' minimum comfortable width. When the Host reports that a page overflows the panel by more than a scrollbar's worth, the panel lays the page out **wider** than its own box — up to `MAX_LAYOUT_WIDTH_PX`, 1280 CSS pixels — and scales the picture back down into the sidebar. The height is scaled by the same factor, so the aspect ratio always matches the box and `object-fit: fill` cannot distort. This exists so a wide page is shown as the site intends rather than collapsed into a one-column phone layout with a horizontal scrollbar.
+
+The cost is real and worth knowing: **a widened page has smaller text.** Measured, for a 14px body font in a 564px-wide sidebar: at the box width the text is 14.0px on screen; widened to 960 it is 8.2px; widened to 1280 it is 6.2px. So the widening is a genuine trade — horizontal fidelity against legibility. On a wider sidebar the same page needs less widening (at 750px, 960 gives 10.9px), and a page that fits is never widened at all.
+
+The layout width **tracks your sidebar in both directions**: it is never narrower than the panel box (which would magnify the capture into blur), and it is capped at 1280 only when the *page's own need* is what drives the widening — a sidebar dragged wider than 1280 is laid out at its own width. Once a page has asked for room it keeps it, so dragging the sidebar in and out does not make the page reflow and oscillate. `MAX_LAYOUT_WIDTH_PX` is currently a constant in `src/client/panel/live-surface.tsx`, not a setting: turning it into one needs a Host schema field, and the comment there marks it as the single line to change when that field exists.
 
 **When changes take effect:** every field is volatile, so an edit commits in place instead of remounting the plugin, which would kill the Chrome you are using. But the four launch-affecting fields — `executablePath`, `port`, `userDataDir`, `headless` — are read when the driver is constructed, so they need a **DSH restart** to matter. That is deliberate: changing them under a live Chrome would orphan your window. `headless` has the `POST /api/sidebrowser/window` escape hatch — it relaunches the browser in the other mode against the same profile directory, which is safe because the session lives in the profile rather than in the window.
 
@@ -266,21 +290,23 @@ pnpm verify:real # drives a REAL Chrome and a REAL page (see below)
 
 ### Verifying against a real browser
 
+Every gate below launches a real Chrome in its own throwaway profile, drives real CDP, and prints `PASS`/`FAIL` per check with the measured numbers. All are headless by default.
+
 ```bash
-pnpm verify:real
+pnpm run verify:bundle        # the client bundle's loader envelope, module shape, inject list, tab identity
+pnpm run verify:real          # 40 checks — the browser_* tools and the DeepSeek-web bridge
+pnpm run verify:live          # 17 checks — the live transport end to end
+pnpm run verify:live:fetch    # 16 checks — the long-poll transport
+pnpm run verify:live:quality  # 24 checks — resolution, flicker, cadence, JPEG quality
+pnpm run verify:live:aspect   # 24 checks — the picture's aspect ratio equals the panel box's
+pnpm run verify:live:flicker  # idle behaviour: a still page stops producing pictures
+pnpm run verify:live:latency  # the frame's end-to-end latency
+pnpm run verify:deepseek-web  # 44 checks offline, 50 with SIDEBROWSER_LIVE=1
 ```
 
-This is the check that matters, and it exists because of how this plugin went.
-Every defect it shipped with passed the unit suite and a clean build — the mount
--time throw that unregistered all seventeen HTTP routes, a tab body reading a
-prop the shell never passes, the popup unmounting itself before the click could
-land, a selection race that made every command act on the wrong tab, and AI
-explain answering with the user's own prompt. All of them were invisible to
-mocks and obvious the moment a real browser was involved.
+Run `verify:real` after changing the `browser_*` tools, and `verify:live:*` after changing anything about the live view.
 
-`pnpm verify:real` imports the production driver, the production `browser_*`
-tools and the production DeepSeek-web bridge, launches a real Chrome, and drives
-real pages against 23 assertions:
+`verify:real` imports the production driver, the production `browser_*` tools and the production DeepSeek-web bridge, launches a real Chrome, and drives real pages against 40 assertions:
 
 | Area | What it proves |
 |---|---|
@@ -291,10 +317,9 @@ real pages against 23 assertions:
 | AI explain | the composer is found, the prompt is typed, Enter is sent, the streaming answer is awaited, and the extracted text is the model's reply — **without** the user's prompt and **without** the model label |
 | Translation | the site is opened with the text, the result is on the page, and the engine used is reported |
 
-Nothing in the plugin is mocked; only the page is a local stand-in, because the
-real sites need an account and must not be driven by a test. Set
-`SIDEBROWSER_CHROME` to point at a different browser and `SIDEBROWSER_HEADLESS=0`
-to watch it run.
+`verify:live:quality` and `verify:live:aspect` are the two that guard the user's loudest complaint, the stretched picture. `verify:live:aspect` deliberately includes a **control**: it feeds the encoder the pre-fix pair from the old bug (a widened width with the original height, `1280 × 900` into a `564 × 900` box), measures **+126.95% distortion**, and asserts its own arithmetic rejects it. That control is what stops the aspect checks from being vacuous — a gate that cannot fail proves nothing.
+
+Nothing in the plugin is mocked; only the page is a local stand-in, because the real sites need an account and must not be driven by a test. Set `SIDEBROWSER_CHROME` to point at a different browser. `SIDEBROWSER_HEADLESS=0` will **put a real window on your screen** — it is for watching a gate run by hand, and `docs/SESSION-HANDOFF.md` §12 records why the default must stay headless.
 
 ### Layout
 
@@ -304,22 +329,25 @@ src/
   browser/
     cdp-client.ts           Minimal CDP WebSocket client (ws only)
     driver.ts               Stateful controller: launches Chrome, owns tabs, turns intents into CDP calls
-    screenshot-stream.ts    Timed capture with change detection and single-frame retention
+    screenshot-stream.ts    Timed capture with change detection and single-frame retention (the fallback when the live view is unavailable)
+    screencast-bridge.ts    The live-view source: owns one Chrome screencast, follows tab switches, fans frames out
   host/
     routes.ts               /api/sidebrowser control routes and the trust fence
+    live-gateway.ts         The /api/sidebrowser/live WebSocket: frame fan-out, input dispatch, viewport lock, viewer refcount
     agent-tools.ts          The five browser_* tools
   client/
     index.ts                Client plugin entry (JSX-free; re-exports surfaces)
     surfaces.tsx            Every registration: tab type, body, title, menu item, footer row, settings card, popup host
-    panel.tsx               The sidebar panel (URL bar, navigation, live view, tab strip, text view)
+    panel.tsx               The sidebar panel (URL bar, navigation, text toggle, live view, tab strip)
     panel/
-      use-live-frame.ts     Live-frame polling: repaints only on change, never while hidden
+      live-surface.tsx      The interactive surface: the viewport handshake, and pointer/wheel/key forwarding
+      use-live-frame.ts     The polled frame, and the live socket and long poll that replaced it
       use-browser-state.ts  The panel's browser-state subscription
     selection.ts            Selection recognition (word / passage) and placement maths
     selection-host.tsx      Document-wide selection listener
     selection-popup.tsx     The popup itself
-    settings-card.tsx       The settings card (bound config form, staged writes)
-    shortcuts.ts            Parsing and validation for shortcut URLs
+    settings-card.tsx       The settings card, and the write path: Host → form → this browser
+    shortcuts.ts            Parsing and validation for the retained `shortcuts` setting
     api.ts                  Typed route client that never throws an unhandled rejection
     deepseek-web.ts         Asking / translating through the DeepSeek web page (defensive extraction)
     locales.ts              Chinese and English copy

@@ -78,6 +78,17 @@ export interface HostBrowserState {
    * a URL itself.
    */
   shortcuts: readonly string[]
+  /**
+   * Whether the Host is relaunching the browser right now.
+   *
+   * Matching the Host's device scale factor is a launch-flag change, so a panel
+   * that connects to an already-running browser on a non-1× display costs one
+   * relaunch of a couple of seconds. The panel is blank for that whole time, and
+   * a blank panel with no explanation is indistinguishable from a crash — so the
+   * Host reports it and the panel says so. Absent on an older Host, which reads
+   * as false rather than as an unknown the panel has to handle.
+   */
+  restarting?: boolean
 }
 
 /** One captured frame, as the screenshot stream shapes it. */
@@ -126,8 +137,27 @@ export type SideBrowserResult<T> =
 /** Route path prefix every Host route shares. */
 const ROUTE = '/api/sidebrowser'
 
-/** How long one route call may take before the client gives up on it. */
-const DEFAULT_TIMEOUT_MS = 20_000
+/**
+ * How long one route call may take before the client gives up on it.
+ *
+ * This is deliberately ABOVE the CDP layer's own per-command ceiling
+ * (`src/browser/cdp-client.ts`, 30 s), and that ordering is the whole point.
+ * Every route that awaits a CDP command can legitimately take up to that
+ * ceiling — a navigation to a page that loads slowly really does stall the
+ * tab's renderer for 30 s, at which point the Host gives up and says so in its
+ * own words ("Page.navigate timed out after 30000ms").
+ *
+ * With the client's deadline *below* that ceiling the client always loses the
+ * race: it reports "the host did not answer" at 20 s while the Host keeps
+ * working for another 10 s and, for an action, really does carry it out. That
+ * is exactly the reported "I sent it, but it says I did not send it" — the
+ * action succeeded and the user was told it failed. The Host's own 30 s error
+ * is more useful than the client's guess, so the client waits for it.
+ *
+ * The extra few seconds matter for the restart path too, which is budgeted far
+ * above the three seconds its own message advertises.
+ */
+const DEFAULT_TIMEOUT_MS = 35_000
 
 /**
  * Ask for a signal that fires after `ms`.
@@ -174,6 +204,229 @@ function describeStatus(status: number, body: string): string {
   return detail === ''
     ? `The host answered HTTP ${status}`
     : `The host answered HTTP ${status}: ${detail}`
+}
+
+/** The part of `window.location` the live-endpoint derivation reads. */
+export interface SocketOriginLike {
+  /** The page's scheme, colon included, as `location.protocol` reports it. */
+  protocol: string
+  /** Host and port, as `location.host` reports it. */
+  host: string
+}
+
+/**
+ * Derive the absolute WebSocket URL of the live view.
+ *
+ * The live socket has to carry the GUI's own credentials, which means it has
+ * to be same-origin — so the URL is built from the page it is running in, not
+ * from a hardcoded host.
+ *
+ * Two shells serve that page, and they disagree about what a socket URL even
+ * looks like:
+ *
+ * - The **Web GUI** serves the page over http(s), so `ws:` (or `wss:` on an
+ *   https page) against `location.host` is exactly right.
+ * - The **DSH Desktop shell** serves the GUI from the custom scheme
+ *   `dsh-app://app/`. `location.protocol` there is neither http nor https, so
+ *   the mechanical `"http" → "ws"` substitution people reach for produces a
+ *   `dsh-app:` URL that no socket can open. The only other thing the page
+ *   knows is `document.baseURI`, so that is what this falls back to — and if
+ *   it does not resolve to a real ws/wss origin either, the honest answer is
+ *   `undefined` and the caller stays on its existing path rather than opening
+ *   a socket that cannot work.
+ *
+ * Note what the base-URI branch deliberately does *not* do: it does not map
+ * http/https onto ws/wss the way the first branch does. The relative fetches
+ * this client already makes go through that same base URI, so anything it
+ * resolves to is by definition a page scheme the shell forwards for the GUI
+ * itself — and guessing a socket origin for it would be inventing one.
+ *
+ * @param basePath - the route prefix, normally {@link ROUTE}.
+ * @param locationLike - the page's own location, or undefined when there is none.
+ * @param baseURI - the document's base URI, the only other origin the page knows.
+ * @returns an absolute `ws:`/`wss:` URL, or undefined when none can be derived.
+ */
+export function deriveLiveSocketUrl(
+  basePath: string,
+  locationLike: SocketOriginLike | undefined,
+  baseURI: string | undefined,
+): string | undefined {
+  const path = `${basePath.replace(/\/+$/, '')}/live`
+  if (locationLike !== undefined && (locationLike.protocol === 'http:' || locationLike.protocol === 'https:')) {
+    return `${locationLike.protocol === 'https:' ? 'wss:' : 'ws:'}//${locationLike.host}${path}`
+  }
+  if (baseURI === undefined || baseURI === '') return undefined
+  let resolved: URL
+  try {
+    resolved = new URL(path, baseURI)
+  } catch {
+    return undefined
+  }
+  return resolved.protocol === 'ws:' || resolved.protocol === 'wss:' ? resolved.toString() : undefined
+}
+
+/** The page identity one live response carries in its headers. */
+export interface LiveResponseMeta {
+  /** Host-side frame id, echoed back as `since` so the next poll can answer 204. */
+  frameId: number
+  /** Current page URL, percent-decoded. */
+  url: string
+  /** Current page title, percent-decoded. */
+  title: string
+  /** The viewport the Host actually applied, for diagnostics. */
+  viewport: string
+}
+
+// The input event shapes live next to the transport that builds them, in
+// `panel/use-live-frame.ts`. This is a type-only import, so it is erased at
+// compile time and the two modules do not depend on each other at runtime.
+import type { CompositionUpdate, LiveInputEvent } from './panel/use-live-frame.ts'
+
+/**
+ * Percent-decode a header value without ever throwing.
+ *
+ * The Host encodes `x-dsh-url` and `x-dsh-title` because a page title can hold
+ * any character a site likes, including a lone `%` that `decodeURIComponent`
+ * throws on. A diagnostic header must never be able to take down the view it
+ * describes.
+ * @param value - the raw header value, or null when absent.
+ * @returns the decoded value, or the raw one when it will not decode.
+ */
+function decodeHeader(value: string | null | undefined): string {
+  if (value === null || value === undefined) return ''
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+/**
+ * Read the `x-dsh-*` headers off one live response.
+ *
+ * A live response is a binary frame carrying its identity in headers rather
+ * than in a JSON envelope, because the body has to stay a frame. Taking a
+ * reader instead of a `Headers` keeps this pure and unit-testable.
+ * @param header - reads a header by lower-case name, as `Headers.get` does.
+ * @returns the page identity, with absent fields as empty or zero.
+ */
+export function readLiveMeta(header: (name: string) => string | null | undefined): LiveResponseMeta {
+  const frameId = Number(header('x-dsh-frame-id'))
+  return {
+    frameId: Number.isFinite(frameId) && frameId > 0 ? Math.round(frameId) : 0,
+    url: decodeHeader(header('x-dsh-url')),
+    title: decodeHeader(header('x-dsh-title')),
+    viewport: decodeHeader(header('x-dsh-viewport')),
+  }
+}
+
+/** The query one `/live/frame` request carries. */
+export interface LiveFrameQuery {
+  /** The newest frame id this client holds; omitted when zero. */
+  since?: number
+  /** How long the Host should hold the request open waiting for a frame. */
+  waitMs?: number
+  /** Viewport width to apply with this request. */
+  width?: number
+  /** Viewport height to apply with this request. */
+  height?: number
+  /** Device pixel ratio to apply with this request. */
+  dpr?: number
+  /** Aborts this one request, which is how a held poll is cut short. */
+  signal?: AbortSignal
+}
+
+/**
+ * Build the path of one long-poll request.
+ *
+ * The viewport rides on the poll rather than on a round trip of its own: the
+ * next request is always already in flight, so a sidebar drag reaches the Host
+ * without anything extra having to be sent.
+ * @param basePath - the route prefix.
+ * @param params - the query to encode.
+ * @returns the path, with the query already attached.
+ */
+export function liveFramePath(basePath: string, params: LiveFrameQuery): string {
+  const query = new URLSearchParams()
+  const since = Math.round(params.since ?? 0)
+  if (since > 0) query.set('since', String(since))
+  if (params.waitMs !== undefined) query.set('wait', String(Math.round(params.waitMs)))
+  if (params.width !== undefined) query.set('w', String(Math.round(params.width)))
+  if (params.height !== undefined) query.set('h', String(Math.round(params.height)))
+  if (params.dpr !== undefined) query.set('dpr', String(params.dpr))
+  const suffix = query.toString()
+  return `${basePath.replace(/\/+$/, '')}/live/frame${suffix === '' ? '' : `?${suffix}`}`
+}
+
+/**
+ * What one long-poll request answered.
+ *
+ * `idle` is a real answer and not a failure: the Host held the request open and
+ * the page did not change inside that window, which is what an unchanged page
+ * looks like on a push transport.
+ */
+export type LiveFrameResponse =
+  | ({
+    kind: 'frame'
+    meta: LiveResponseMeta
+    data: Uint8Array
+  } & Partial<Record<'layoutWidth' | 'layoutHeight' | 'contentWidth', number>>)
+  | { kind: 'idle'; meta: LiveResponseMeta }
+
+/**
+ * Read an error or event reason as a sentence worth showing.
+ *
+ * An `AbortError` is named rather than stringified because a poll that was cut
+ * short on purpose reads very differently in a status line from one that failed
+ * to reach the host at all.
+ * @param reason - whatever was thrown or rejected.
+ * @returns the message.
+ */
+function reasonText(reason: unknown): string {
+  if (reason instanceof Error) {
+    return reason.name === 'AbortError' ? 'The request was cancelled' : reason.message
+  }
+  return String(reason)
+}
+
+/**
+ * Read the frame header that says how wide the page's content wants to be.
+ *
+ * Structural, like the cursor: the Host owns the header's name and the meaning of
+ * its value, and reading it this way means the plumbing is already in place the
+ * moment that route starts sending it, with nothing here to change. Absent is the
+ * normal case for a page that fits, and it is deliberately not zero — "the page
+ * fits" and "the Host has not measured" are different answers.
+ * @param response - the live frame response.
+ * @returns the CSS width the content needs, or undefined when unreported.
+ */
+/**
+ * Read the frame headers that say how the page is really laid out.
+ *
+ * Structural, like the cursor: the Host owns these header names and what they
+ * mean, and reading them this way means the plumbing is already in place the
+ * moment the route starts sending them, with nothing here to change.
+ *
+ * `layoutWidth`/`layoutHeight` are the layout viewport — the page's CSS box with
+ * the scrollbar **excluded**, and that exclusion is the whole point: the frame is
+ * `innerWidth`, which includes the scrollbar strip, so deriving the page's width
+ * from the frame addresses the ~16px the scrollbar occupies. Those are the
+ * clicks near the right edge.
+ *
+ * `contentWidth` is absent when the page **fits**, and that is a positive
+ * statement — "no widening needed" — not "the measurement did not arrive".
+ * @param response - the live frame response.
+ * @returns whatever the Host reported, with absent fields left absent.
+ */
+function readGeometry(response: LiveFrameResponse): Record<string, number> {
+  if (response.kind !== 'frame') return {}
+  const raw = response as Record<string, unknown>
+  const out: Record<string, number> = {}
+  for (const field of ['layoutWidth', 'layoutHeight', 'contentWidth']) {
+    const value = raw[field]
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) out[field] = Math.round(value)
+  }
+  return out
 }
 
 /** The typed route client every surface in this plugin shares. */
@@ -247,6 +500,102 @@ export class SideBrowserApi {
   }
 
   /**
+   * The absolute URL of the live socket, or undefined when this shell has none.
+   *
+   * Unlike every other call on this client this one neither fetches nor fails:
+   * it is a derivation, so a deployment that cannot host a WebSocket (the
+   * Desktop shell's custom scheme) gets `undefined` and keeps the polled view
+   * rather than an error to display.
+   * @returns the ws/wss URL of `/live`, or undefined.
+   */
+  liveSocketUrl(): string | undefined {
+    const here: SocketOriginLike | undefined = typeof window === 'undefined'
+      ? undefined
+      : { protocol: window.location.protocol, host: window.location.host }
+    const baseURI = typeof document === 'undefined' ? undefined : document.baseURI
+    return deriveLiveSocketUrl(this.basePath, here, baseURI)
+  }
+
+  /**
+   * One long-poll request for the live view.
+   *
+   * This is the whole transport for a shell with no WebSocket origin — the
+   * Desktop app, where an upgrade request arrives with a `dsh-app:` origin the
+   * Host's fence will not accept, and where `fetch` is the one channel
+   * demonstrably in use. It answers with the same binary frame the socket
+   * pushes, so nothing above it has to know which transport is running.
+   *
+   * Deliberately not routed through {@link call}: that helper exists to parse a
+   * flat JSON envelope, and this response is a body of JPEG bytes with its
+   * identity in headers. A `204` is a *successful* answer here — the Host held
+   * the request and the page did not change inside the window — so it must not
+   * be turned into a failure.
+   * @param options - what the client already holds, what it wants, and a deadline.
+   * @returns the frame, or proof that the page did not change.
+   */
+  async liveFrame(options: LiveFrameQuery = {}): Promise<SideBrowserResult<LiveFrameResponse>> {
+    let response: Response
+    try {
+      response = await fetch(liveFramePath(this.basePath, options), {
+        // Same fence, same credentials as every other route on this client.
+        credentials: 'same-origin',
+        signal: options.signal,
+      })
+    } catch (error) {
+      return { ok: false, error: `Cannot reach the host browser: ${reasonText(error)}` }
+    }
+    const meta = readLiveMeta(name => response.headers.get(name))
+    if (response.status === 204) return { ok: true, value: { kind: 'idle', meta } }
+    if (!response.ok) {
+      const raw = await response.text().catch(() => '')
+      return { ok: false, error: describeStatus(response.status, raw) }
+    }
+    let data: Uint8Array
+    try {
+      data = new Uint8Array(await response.arrayBuffer())
+    } catch (error) {
+      return { ok: false, error: `The live frame could not be read: ${reasonText(error)}` }
+    }
+    // A 200 with no body is the Host's own race between producing a frame and
+    // this client giving up on the request; treating it as idle keeps the poll
+    // alive instead of spending a retry on it.
+    if (data.byteLength === 0) return { ok: true, value: { kind: 'idle', meta } }
+    return { ok: true, value: { kind: 'frame', meta, data, ...readGeometry({ kind: 'frame', meta, data }) } }
+  }
+
+  /**
+   * Deliver one input event to the live view.
+   *
+   * The same body the socket carries, behind the same fence, so one Host
+   * implementation can serve both without the client having to know which
+   * transport it ended up on.
+   * @param event - the pointer, wheel or key event to dispatch in the page.
+   */
+  async liveInput(event: LiveInputEvent): Promise<SideBrowserResult<null>> {
+    return this.post('/live/input', { t: 'in', e: event })
+  }
+
+  /**
+   * Hand a committed input-method composition to the live view.
+   *
+   * The `enter` flag is the Host's to act on and deliberately not the client's
+   * to emulate: the page submits on Enter's **keydown**, so the text has to be
+   * in the field before that key arrives. The Host therefore inserts the text
+   * first and only then sends Enter itself — a client that sent its own Enter
+   * over the input channel could easily get the two the wrong way round, and the
+   * result would be a submit with an empty box, which looks like the page's bug
+   * and is not.
+   *
+   * `phase: 'end'` is the commit; an empty `phase: 'start'` or `'update'` cancels
+   * a composition in progress, which is the Host's measured sequence too.
+   * @param update - the composition step to commit.
+   * @param enter - whether to follow the insert with Enter in the page.
+   */
+  async liveComposition(update: CompositionUpdate, enter: boolean): Promise<SideBrowserResult<null>> {
+    return this.post('/live/composition', { t: 'ime', update, enter })
+  }
+
+  /**
    * POST a JSON body to a route.
    *
    * The Host requires `application/json` and refuses anything else with 415,
@@ -297,10 +646,16 @@ export class SideBrowserApi {
  * `naturalWidth` turns that into something readable, without asking anyone to
  * read a one-pixel font off a screenshot.
  * @param report - the fields to record.
- * @returns nothing; a failed report is not worth surfacing to the user.
+ * @returns whether the Host accepted it.
  */
-async reportClient(report: Record<string, unknown>): Promise<void> {
-  await this.post('client-report', report).catch(() => undefined)
+async reportClient(report: Record<string, unknown>): Promise<boolean> {
+  // The outcome is returned rather than discarded. It used to be swallowed over
+  // a void return, which made "the panel never reported" and "the panel
+  // reported and was refused" indistinguishable from the outside — and this is
+  // the one window onto a live view, so its own failure must be the one thing
+  // it is allowed to report.
+  const result = await this.post('client-report', report).catch(() => undefined)
+  return result?.ok === true
 }
 
 /**
@@ -434,7 +789,7 @@ async reportClient(report: Record<string, unknown>): Promise<void> {
       ...(options.tabId === undefined ? {} : { tabId: options.tabId }),
       ...(options.fullPage === true ? { fullPage: true } : {}),
       ...(options.scale === undefined ? {} : { scale: options.scale }),
-    }, { timeoutMs: 25_000 })
+    })
     if (!result.ok) return result
     const frame = SideBrowserApi.frame(result.value.frame)
     if (frame === undefined) return { ok: false, error: 'The host returned an empty frame' }
@@ -461,7 +816,7 @@ async reportClient(report: Record<string, unknown>): Promise<void> {
   async frame(have = 0): Promise<SideBrowserResult<
     { changed: true; frame: HostBrowserFrame } | { changed: false; frameId: number; capturedAt: string }
   >> {
-    const result = await this.call<Record<string, unknown>>(`/frame${have > 0 ? `?have=${have}` : ''}`, { timeoutMs: 25_000 })
+    const result = await this.call<Record<string, unknown>>(`/frame${have > 0 ? `?have=${have}` : ''}`)
     if (!result.ok) return result
     const raw = result.value
     if (SideBrowserApi.bool(raw.changed)) {
@@ -506,12 +861,13 @@ async reportClient(report: Record<string, unknown>): Promise<void> {
    * @param options - which tab, the character cap, and whether to ask for the
    *   structure inventory.
    */
-  async text(options: { tabId?: string; maxChars?: number; includeInventory?: boolean } = {}): Promise<SideBrowserResult<HostPageText>> {
+  async text(options: { tabId?: string; maxChars?: number; includeInventory?: boolean; fromEnd?: boolean } = {}): Promise<SideBrowserResult<HostPageText>> {
     const result = await this.post<Record<string, unknown>>('/text', {
       ...(options.tabId === undefined ? {} : { tabId: options.tabId }),
       ...(options.maxChars === undefined ? {} : { maxChars: options.maxChars }),
       ...(options.includeInventory === true ? { includeInventory: true } : {}),
-    }, { timeoutMs: 25_000 })
+      ...(options.fromEnd === true ? { fromEnd: true } : {}),
+    })
     if (!result.ok) return result
     const raw = result.value
     return {

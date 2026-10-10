@@ -21,7 +21,7 @@
  */
 
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { BrowserError, type BrowserDriver } from '../browser/driver.ts'
 
 /** Unconstrained JSON value the tools return (their output schema is the JSON node). */
@@ -35,6 +35,146 @@ export const SIDEBROWSER_TOOL_NAMES = [
   'browser_tabs',
   'browser_screenshot',
 ] as const
+
+/**
+ * How many times the agent has driven the browser since the Host started.
+ *
+ * Monotonic and in memory, which is the whole design: the sidebar polls this
+ * once every couple of seconds to decide whether to reveal itself, and a
+ * monotonic integer answers "did anything happen since I last looked?" without
+ * the panel ever having to ask the browser. The panel is collapsed in exactly
+ * the case where it cannot know this for itself — when the agent drives the page
+ * while the user is looking at the conversation.
+ */
+let browserActivitySeq = 0
+
+/**
+ * The conversation the newest browser activity belongs to, when it can be named.
+ *
+ * ## Why the counter alone was not enough
+ *
+ * Every panel in the app polls the same monotonic counter, and every panel that
+ * sees it advance reveals its own column. That is right while there is one
+ * conversation on screen and wrong the moment there are two: a `browser_open`
+ * issued from conversation A revealed the side browser in conversation B as well,
+ * dragging B's column open under a user who was typing in it. The activity is a
+ * fact about ONE conversation, so a panel that can tell which one it is must be
+ * able to ask.
+ *
+ * ## What it is
+ *
+ * The session id of the agent that made the call, read from the tool execution
+ * context (`exec.agent.sessionId`), which the agent loop sets for every call. It
+ * is a plain string on the wire because the client half must not depend on the
+ * session package's types.
+ *
+ * `undefined` when the call cannot be attributed — a Host with no agent on the
+ * execution, an older ACP bridge, a future caller that has no session. Absence is
+ * deliberately NOT "belongs to nobody": it means "unknown", and an unknown
+ * activity reveals every panel, because refusing to reveal would turn a
+ * bookkeeping gap into a feature that silently does nothing.
+ */
+let browserActivitySession: string | undefined
+
+/**
+ * Note that the agent is about to drive the browser.
+ *
+ * Called on tool ENTRY rather than on success, because the panel reveals itself
+ * the moment the agent starts working, and a `browser_open` that then fails is
+ * still something that moved: the user needs to see the refusal, which is often
+ * "install Chrome" or "log in".
+ *
+ * `reason` exists as a parameter even though only `'tool'` is a source today. It
+ * is one word to add a second one later; changing this signature would touch
+ * every call site and every test for no benefit until that day comes.
+ * @param reason - what caused the activity; currently always `'tool'`.
+ * @param sessionId - the conversation that caused it, when it can be named.
+ */
+export function noteBrowserActivity(reason: string, sessionId?: string): void {
+  // Read for its documentation value: a lint that flags unused parameters is the
+  // reason this assignment exists.
+  void reason
+  browserActivitySeq += 1
+  browserActivitySession = sessionId
+}
+
+/**
+ * Read the activity counter and the conversation it belongs to.
+ *
+ * Exported for the `/reveal` route, which is the only reader: it must be able to
+ * answer in constant time without touching the driver, because it is polled every
+ * couple of seconds even while nothing is happening.
+ *
+ * The session is reported beside the counter rather than instead of it, so a
+ * caller that cannot name its own conversation keeps the old behaviour: it sees
+ * the counter move and reveals. Only a caller that KNOWS it is a different
+ * conversation from the one that acted can decide not to.
+ * @returns the number of {@link noteBrowserActivity} calls so far, and who made the newest.
+ */
+export function readBrowserActivity(): { seq: number, sessionId?: string } {
+  return browserActivitySession === undefined
+    ? { seq: browserActivitySeq }
+    : { seq: browserActivitySeq, sessionId: browserActivitySession }
+}
+
+/**
+ * Read the conversation id an execution belongs to, when the Host can name it.
+ *
+ * ## Why three property names
+ *
+ * `exec.agent` is the `Agent` handle from the agent loop, and which property on it
+ * carries the conversation identity is not something a plugin can settle by
+ * looking at its own source: the `Agent` interface is a type-only import from a
+ * package this plugin does not ship, and the deployed Host decides what the
+ * runtime object actually has. Two spellings are in use across the ecosystem —
+ * `sessionId`, which is what the session package brands and what a `resume` is
+ * keyed by, and `id`, which is what the third-party shared-browser plugin reads
+ * for its own per-task scoping. A handle may carry either, or both, or neither.
+ *
+ * So all three candidates are tried in order and the first non-empty string wins.
+ * Reading only one of them is the failure mode worth avoiding: the value is used
+ * to keep one conversation's browsing out of another's sidebar, and a miss there
+ * does not throw — it silently degrades to "attribution unknown", which the client
+ * treats as "possibly mine" and reveals. Wrong in the safe direction, but wrong.
+ *
+ * Read structurally and defensively, and inside a `try`: an optional field on a
+ * type-only import is exactly the shape that a getter can throw from, and a tool
+ * must never fail because of bookkeeping.
+ * @param exec - the tool execution context.
+ * @returns the session id, or undefined when it cannot be read.
+ */
+function sessionOf(exec: ToolRunContext): string | undefined {
+  try {
+    const agent = (exec as { agent?: Record<string, unknown> }).agent
+    if (agent === undefined || agent === null) return undefined
+    for (const key of ['sessionId', 'id', 'agentId'] as const) {
+      const value = agent[key]
+      if (typeof value === 'string' && value !== '') return value
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Count every call to the given tools as browser activity.
+ *
+ * Wrapping once here rather than bumping inside each `execute` is what keeps the
+ * five tools free of bookkeeping: a sixth tool added later is counted the moment
+ * it is registered, with no chance of being forgotten.
+ * @param tools - the definitions to wrap.
+ * @returns the same tools, counting on entry.
+ */
+function countActivity(tools: ToolDefinition[]): ToolDefinition[] {
+  return tools.map(tool => ({
+    ...tool,
+    async execute(args: unknown, exec: ToolRunContext): Promise<unknown> {
+      noteBrowserActivity('tool', sessionOf(exec))
+      return await tool.execute(args, exec)
+    },
+  }))
+}
 
 /** Model-facing JSON rendering shared by every tool. */
 function renderJson(_args: unknown, value: unknown): ContentBlock[] {
@@ -83,13 +223,13 @@ function tabView(tab: { id: string, url: string, title: string, selected: boolea
  * @returns the tool definitions, in {@link SIDEBROWSER_TOOL_NAMES} order.
  */
 export function buildSidebrowserTools(driver: BrowserDriver): ToolDefinition[] {
-  return [
+  return countActivity([
     buildOpenTool(driver),
     buildReadTool(driver),
     buildActTool(driver),
     buildTabsTool(driver),
     buildScreenshotTool(driver),
-  ]
+  ])
 }
 
 function buildOpenTool(driver: BrowserDriver): ToolDefinition {

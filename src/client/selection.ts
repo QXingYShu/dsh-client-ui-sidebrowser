@@ -26,6 +26,11 @@
 export const MAX_SELECTION_CHARS = 2_000
 
 /** Attribute marking this plugin's own DOM, which must never trigger the popup. */
+// The one classifier, imported rather than reimplemented. It lives with
+// `buildExplainPrompt`, which is what actually keys on the result; see the note
+// above `classify`.
+import { classifySelection } from './deepseek-web.ts'
+
 export const OWN_SURFACE_ATTRIBUTE = 'data-dsh-sidebrowser'
 
 /** What one detected selection carries. */
@@ -140,15 +145,19 @@ export function detectSelection(event: MouseEvent | Event): DetectedSelection | 
  * space-delimited scripts, and character count for scripts that do not use
  * it (Chinese, Japanese, Thai). A multi-character CJK run is a phrase, not a
  * word, even though it contains no spaces.
+ *
+ * **No local implementation.** This file used to carry its own copy of this
+ * rule, and it drifted: its `\p{L}` was unscoped, so Han characters matched it
+ * and a short Chinese *sentence* was classified as a word — which sent the
+ * popup's "explain this word" prompt at a phrase. Two copies of one rule is two
+ * things to keep in step, and they were not. The single copy lives with the
+ * prompt builder that keys on it.
  * @param text - the trimmed selection.
  * @returns the classification the prompt builder keys on.
  */
 function classify(text: string): 'word' | 'phrase' {
-  if (/\s/.test(text)) return 'phrase'
-  if (/^[\p{L}\p{N}'’-]{1,24}$/u.test(text)) return 'word'
-  return Array.from(text).length <= 2 ? 'word' : 'phrase'
+  return classifySelection(text)
 }
-
 /**
  * Compute where the popup should sit.
  *

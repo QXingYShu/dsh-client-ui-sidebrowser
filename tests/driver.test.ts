@@ -359,6 +359,103 @@ describe('click argument validation', () => {
   })
 })
 
+describe('adopting targets the driver is still opening', () => {
+  /**
+   * A driver wired to a fake CDP client, with the attach deliberately slow.
+   *
+   * The race lives in that delay: `open()` cannot publish its record until
+   * `attachSession` answers, and a snapshot landing in between sees a target no
+   * record claims. Making the delay an awaitable gate lets a test put a refresh
+   * inside the window instead of hoping to hit it.
+   */
+  function racingDriver(): {
+    driver: Driver
+    releaseAttach: () => void
+    snapshot: () => Promise<void>
+  } {
+    const driver = makeDriver()
+    let openGate: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { openGate = resolve })
+    const internals = driver as unknown as Record<string, unknown>
+    internals.client = {
+      isOpen: true,
+      send: async () => ({}),
+      sendObject: async (method: string) => {
+        if (method === 'Target.createTarget') return { targetId: 'TARGET-NEW' }
+        if (method === 'Target.attachToTarget') {
+          // The window: everything a concurrent refresh does happens in here.
+          await gate
+          return { sessionId: 'SESSION-NEW' }
+        }
+        return {}
+      },
+      on: () => {},
+      dispose: () => {},
+    }
+    // A snapshot that offers exactly the target `open()` created and has not yet
+    // published.
+    internals.requireClient = async () => internals.client
+    internals.waitForLoad = async () => undefined
+    internals.attachSession = async () => {
+      await gate
+      return 'SESSION-NEW'
+    }
+    return {
+      driver,
+      releaseAttach: () => { openGate?.() },
+      snapshot: async () => {
+        internals.requireClient = async () => ({
+          isOpen: true,
+          send: async () => ({}),
+          sendObject: async (method: string) => {
+            if (method === 'Target.getTargets') {
+              return { targetInfos: [{ targetId: 'TARGET-NEW', type: 'page', url: 'https://example.com/', title: 'Example' }] }
+            }
+            if (method === 'Target.attachToTarget') return { sessionId: 'SESSION-GHOST' }
+            return {}
+          },
+          on: () => {},
+          dispose: () => {},
+        })
+        await (internals.refreshTargets as () => Promise<void>).call(driver)
+      },
+    }
+  }
+
+  it('does not adopt a target that an in-flight open has already claimed', async () => {
+    // The duplicate-chip bug, and the reason the user sees several tabs showing
+    // one page. Measured live: one `/tabs/open` with ten concurrent `/tabs`
+    // polls produced six Host tabs across a single Chrome target, because each
+    // poll's snapshot found the target before `open()` had inserted its record.
+    const { driver, releaseAttach, snapshot } = racingDriver()
+    const opening = driver.open('https://example.com/')
+    // A poll lands squarely inside the attach window.
+    await snapshot()
+    releaseAttach()
+    const tab = await opening
+
+    const tabs = await (driver as unknown as { tabs: Map<string, unknown> }).tabs
+    expect(tabs.size).toBe(1)
+    expect([...tabs.values()].map(entry => (entry as { id: string }).id)).toEqual([tab.id])
+  })
+
+  it('lets a later refresh adopt the target once open has finished', async () => {
+    // The reservation is released on every path. If it leaked, the tab would be
+    // permanently invisible to every later resync — strictly worse than the
+    // duplicate it prevents, because the user could never get rid of it.
+    const { driver, releaseAttach, snapshot } = racingDriver()
+    const opening = driver.open('https://example.com/')
+    await snapshot()
+    releaseAttach()
+    await opening
+    // A second snapshot after the open settled must still match the tab it
+    // published rather than adopting a second copy of the same target.
+    await snapshot()
+    const tabs = await (driver as unknown as { tabs: Map<string, unknown> }).tabs
+    expect(tabs.size).toBe(1)
+  })
+})
+
 describe('key validation', () => {
   it('rejects an empty key name before touching the browser', async () => {
     // An empty key would be dispatched as a synthetic event with no key, which
@@ -393,5 +490,192 @@ describe('disposal', () => {
     const driver = makeDriver()
     await driver.dispose()
     await expect(driver.dispose()).resolves.toBeUndefined()
+  })
+})
+/**
+ * Selecting a tab must also tell CHROME, not only this driver.
+ *
+ * Chrome paints the tab that is in front and stops compositing the others, so a page
+ * streamed from a background tab returns a frozen surface for ever — the reported black
+ * screen, measured as a frame that is one flat colour across 100% of its pixels and is
+ * byte-identical at every scroll position. The driver's own `selectedTabId` is bookkeeping
+ * and changes nothing in the browser, so the gap between the two is exactly the bug.
+ *
+ * Asserted on the CDP traffic rather than on a rendered frame, because whether Chrome
+ * chooses to composite is not observable from here at all: the only thing this code can
+ * get wrong is failing to ask.
+ */
+describe('selecting a tab tells Chrome which one is in front', () => {
+  /** A driver with two tracked tabs and a client that records every CDP call. */
+  function driverWithTwoTabs(): { driver: Driver, calls: { method: string, params: unknown }[] } {
+    const driver = makeDriver()
+    const calls: { method: string, params: unknown }[] = []
+    const internals = driver as unknown as {
+      client: unknown
+      tabs: Map<string, unknown>
+      resolveTab: (id: string) => Promise<unknown>
+      syncSelectionFlag: () => void
+    }
+    internals.client = {
+      isOpen: true,
+      send: async (method: string, params: unknown) => {
+        calls.push({ method, params })
+        return {}
+      },
+      sendObject: async (method: string, params: unknown) => {
+        calls.push({ method, params })
+        return {}
+      },
+      on: () => {},
+      dispose: () => {},
+    }
+    internals.tabs = new Map([
+      ['tab-1', { id: 'tab-1', targetId: 'TARGET-1', sessionId: 'S1', url: 'https://a.example/', title: 'A', selected: false }],
+      ['tab-2', { id: 'tab-2', targetId: 'TARGET-2', sessionId: 'S2', url: 'https://b.example/', title: 'B', selected: false }],
+    ])
+    internals.syncSelectionFlag = () => {}
+    return { driver, calls }
+  }
+
+  it('activates the target in the browser when a tab is selected', async () => {
+    const { driver, calls } = driverWithTwoTabs()
+    await driver.selectTab('tab-2')
+    // The activation is deliberately not awaited by the selection, so it lands a
+    // microtask later. One turn is enough for the fake client, which never blocks.
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const activations = calls.filter(call => call.method === 'Target.activateTarget')
+    expect(activations).toHaveLength(1)
+    expect(activations[0]?.params).toEqual({ targetId: 'TARGET-2' })
+  })
+
+  it('activates the SECOND tab, not merely some tab', async () => {
+    // A test that only counted calls would pass with the wrong target, and the whole
+    // point is that Chrome is looking at the tab the driver is streaming.
+    const { driver, calls } = driverWithTwoTabs()
+    await driver.selectTab('tab-1')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const activation = calls.find(call => call.method === 'Target.activateTarget')
+    expect(activation?.params).toEqual({ targetId: 'TARGET-1' })
+  })
+
+  it('does not re-activate when the same tab is selected again', async () => {
+    // `setSelectedTab` stays silent on a no-op selection so the screencast bridge is
+    // not told to re-sync for nothing; the activation inherits that, which keeps a
+    // poll loop from sending a CDP call per poll.
+    const { driver, calls } = driverWithTwoTabs()
+    await driver.selectTab('tab-2')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await driver.selectTab('tab-2')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(calls.filter(call => call.method === 'Target.activateTarget')).toHaveLength(1)
+  })
+
+  it('survives a browser that refuses the activation', async () => {
+    // A liveness improvement must never turn a selection change into a failure: a
+    // detached browser or a tab Chrome has already closed would otherwise make the
+    // panel unusable rather than merely stale.
+    const { driver } = driverWithTwoTabs()
+    const internals = driver as unknown as { client: { send: unknown } }
+    internals.client.send = async () => { throw new Error('Target.activateTarget failed (-32001)') }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await expect(driver.selectTab('tab-2')).resolves.toBeTruthy()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    warn.mockRestore()
+  })
+})
+
+/**
+ * The activation is a standing guarantee, not a one-shot effect of a change.
+ *
+ * Measured cause of the reported black screen: the plugin streamed cn.bing.com while
+ * Chrome reported that page `hidden` and a different page `visible`, and every frame was
+ * 6484 bytes of pure rgb(56,56,56) with a full-screen DOM overlay failing to reach the
+ * capture. Activating the page restored it (6724B -> 137861B in one step).
+ *
+ * The activation originally sat after an early return, so it only ran when the selection
+ * CHANGED. Chrome's front tab can move without this driver being told, and nothing then
+ * put it back: re-selecting the same tab returned early and never asked. These cases pin
+ * the standing behaviour, which is the part a revert would silently remove.
+ */
+describe('the front tab is re-asserted, not only changed', () => {
+  /** A driver with two tracked tabs and a client that records every CDP call. */
+  function driverWithTwoTabs(): { driver: Driver, calls: { method: string, params: unknown }[] } {
+    const driver = makeDriver()
+    const calls: { method: string, params: unknown }[] = []
+    const internals = driver as unknown as {
+      client: unknown
+      tabs: Map<string, unknown>
+      syncSelectionFlag: () => void
+    }
+    internals.client = {
+      isOpen: true,
+      send: async (method: string, params: unknown) => {
+        calls.push({ method, params })
+        return {}
+      },
+      sendObject: async (method: string, params: unknown) => {
+        calls.push({ method, params })
+        return {}
+      },
+      on: () => {},
+      dispose: () => {},
+    }
+    internals.tabs = new Map([
+      ['tab-1', { id: 'tab-1', targetId: 'TARGET-1', sessionId: 'S1', url: 'https://a.example/', title: 'A', selected: false }],
+      ['tab-2', { id: 'tab-2', targetId: 'TARGET-2', sessionId: 'S2', url: 'https://b.example/', title: 'B', selected: false }],
+    ])
+    internals.syncSelectionFlag = () => {}
+    return { driver, calls }
+  }
+
+  it('re-asks Chrome when the SAME tab is selected again', async () => {
+    // The regression itself. Chrome can move the front tab behind this driver's back, so
+    // a selection call is the only evidence-gathering point the driver has — and an early
+    // return here is what left the streamed tab hidden for ever.
+    const { driver, calls } = driverWithTwoTabs()
+    await driver.selectTab('tab-2')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const afterFirst = calls.filter(call => call.method === 'Target.activateTarget').length
+    expect(afterFirst).toBe(1)
+    // Forget the cache the way a real drift would: Chrome is no longer in front on us.
+    const internals = driver as unknown as { frontTargetId: string | undefined, frontTargetClient: unknown }
+    internals.frontTargetId = undefined
+    internals.frontTargetClient = undefined
+    await driver.selectTab('tab-2')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const afterSecond = calls.filter(call => call.method === 'Target.activateTarget').length
+    // A re-selection of the tab that is already selected used to return before reaching
+    // the activation at all, so this stayed at one.
+    expect(afterSecond).toBe(2)
+  })
+
+  it('does not spend a CDP command per call when nothing has drifted', async () => {
+    // The other half of the contract: re-asking must not become a command on every poll,
+    // which is why the activation is cached per target and per connection.
+    const { driver, calls } = driverWithTwoTabs()
+    await driver.selectTab('tab-2')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    for (let i = 0; i < 5; i += 1) await driver.selectTab('tab-2')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(calls.filter(call => call.method === 'Target.activateTarget')).toHaveLength(1)
+  })
+
+  it('re-asks after the browser connection is replaced', async () => {
+    // A relaunched browser has its own idea of the front tab, so the cache is keyed on the
+    // connection as well as the target rather than on the target alone.
+    const { driver, calls } = driverWithTwoTabs()
+    await driver.selectTab('tab-2')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const internals = driver as unknown as { client: unknown }
+    internals.client = {
+      isOpen: true,
+      send: async (method: string, params: unknown) => { calls.push({ method, params }); return {} },
+      sendObject: async () => ({}),
+      on: () => {},
+      dispose: () => {},
+    }
+    await driver.selectTab('tab-2')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(calls.filter(call => call.method === 'Target.activateTarget').length).toBe(2)
   })
 })

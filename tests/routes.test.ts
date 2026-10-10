@@ -245,6 +245,7 @@ it('registers every documented endpoint under one prefix', () => {
       `${SIDEBROWSER_API_PREFIX}/key`,
       `${SIDEBROWSER_API_PREFIX}/navigate`,
       `${SIDEBROWSER_API_PREFIX}/reload`,
+      `${SIDEBROWSER_API_PREFIX}/reveal`,
       `${SIDEBROWSER_API_PREFIX}/screenshot`,
       `${SIDEBROWSER_API_PREFIX}/scroll`,
       `${SIDEBROWSER_API_PREFIX}/state`,

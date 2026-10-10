@@ -1,15 +1,12 @@
 /**
- * Quick-launch shortcuts for the side-browser panel.
+ * Quick-launch shortcut parsing, kept for the settings card.
  *
- * The set the user explicitly named — DeepSeek chat, Bing, 百度翻译, 有道翻译 —
- * ships as built-ins, because they are what makes the panel useful the moment
- * it opens. Anything else is a user setting, parsed in the settings card and
- * passed in as `extraShortcuts`, so this module never has to read configuration
- * itself.
- *
- * The URLs live in the client rather than in the Host because they are pure UI
- * affordances: no state, no validation that the Host needs, and a user editing
- * a shortcut should see the change without restarting anything.
+ * The panel no longer renders a shortcut row — the user asked for the bottom of
+ * the panel to be left alone — but the **Host's `shortcuts` setting is not
+ * going anywhere**: a user who has already typed entries into it should not
+ * watch them vanish from their settings page. So the parser and the URL check
+ * stay, because the settings card still validates that field with them, and only
+ * the built-in list that fed the deleted row is gone.
  *
  * @module
  */
@@ -21,21 +18,6 @@ export interface ShortcutEntry {
   /** Where pressing it navigates. */
   url: string
 }
-
-/**
- * The shortcuts every installation offers.
- *
- * Kept in the order a user most likely wants them: the chat they are already
- * signed into, then a search engine, then the two translators.
- */
-export const builtInShortcuts: readonly ShortcutEntry[] = [
-  { label: 'DeepSeek', url: 'https://chat.deepseek.com/' },
-  { label: 'Bing', url: 'https://www.bing.com/' },
-  { label: '百度', url: 'https://www.baidu.com/' },
-  { label: '百度翻译', url: 'https://fanyi.baidu.com/' },
-  { label: '有道翻译', url: 'https://fanyi.youdao.com/' },
-  { label: 'GitHub', url: 'https://github.com/' },
-]
 
 /**
  * Parse the settings field's `name url` lines into shortcut entries.

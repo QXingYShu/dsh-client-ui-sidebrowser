@@ -23,11 +23,27 @@ import { useCallback, useEffect, useState } from 'react'
 import { t } from './locales.ts'
 import { isUsableUrl, parseShortcuts } from './shortcuts.ts'
 import { clampPollMs } from './panel/use-live-frame.ts'
-import { TARGET_LANGUAGES, TRANSLATION_ENGINES } from './deepseek-web.ts'
+import { AUTO_ENGINE_ID, TARGET_LANGUAGES, TRANSLATION_ENGINES } from './deepseek-web.ts'
 import css from './sidebrowser.module.css'
 
 /** The settings namespace this plugin's own row is filed under. */
 export const SETTINGS_NAMESPACE = 'sidebrowser'
+
+/**
+ * The profile entry ids this plugin's settings may be addressed by, most likely
+ * first.
+ *
+ * A standalone install's patch row is `ui-sidebrowser` (see `cordis.patch.yml`);
+ * the bare namespace is the last resort for a Host whose descriptor is keyed by
+ * the namespace itself.
+ *
+ * The **first** entry is also the namespace a durable write goes to, and that is
+ * not a coincidence: the Host's settings API is addressed by profile entry id,
+ * so writing anywhere else would either miss or land in a different document.
+ * Deriving it from this list rather than repeating the string keeps the write
+ * and the registration from drifting apart.
+ */
+export const SETTINGS_ENTRY_IDS = [ 'ui-sidebrowser', SETTINGS_NAMESPACE ]
 
 /**
  * Every field the settings card edits.
@@ -46,6 +62,12 @@ export interface SideBrowserSettings {
   selectionPopup?: boolean
   /** Whether the Host registers the `browser_*` agent tools. */
   agentTools?: boolean
+  /**
+   * Whether the right column is revealed on its own when something happens in
+   * it — a 翻译 / AI解释 the user asked for, or a `browser_*` tool the model
+   * called. Off means the column stays exactly where the user left it.
+   */
+  autoReveal?: boolean
   /** URL the panel opens by default. */
   defaultUrl?: string
   /** Host capture interval, in milliseconds (the Host schema's own unit). */
@@ -100,7 +122,7 @@ interface StagedWrite {
 }
 
 /** One entry's staged form. */
-interface ConfigFormFace<T> {
+export interface ConfigFormFace<T> {
   /** The current snapshot. */
   getSnapshot(): FormSnapshot<T>
   /** Observe changes. */
@@ -121,23 +143,38 @@ export interface SettingsCardProps {
 
 /** Bound form plus the settings values the panel reads live. */
 export interface SettingsSubscription {
-  /** The effective settings, updated whenever the form answers. */
+  /** The stored settings, possibly partial. */
   read(): SideBrowserSettings
-  /** Subscribe to settings changes. */
-  subscribe(listener: (settings: SideBrowserSettings) => void): () => void
+  /**
+   * Subscribe to settings changes.
+   *
+   * Listeners receive the **effective** shape, because both feeds behind this
+   * one build it that way and a caller handed a partial document would have to
+   * re-apply the defaults the feed already applied.
+   */
+  subscribe(listener: (settings: EffectiveSettings) => void): () => void
 }
 
 /** Default values used when the Host has no user-layer entry. */
 export const DEFAULT_SETTINGS: Required<Pick<SideBrowserSettings,
-  'enabled' | 'selectionPopup' | 'agentTools' | 'defaultUrl' | 'captureIntervalMs' | 'targetLanguage' | 'translationEngine'
+  'enabled' | 'selectionPopup' | 'agentTools' | 'autoReveal' | 'defaultUrl' | 'captureIntervalMs' | 'targetLanguage' | 'translationEngine'
 >> = {
   enabled: true,
   selectionPopup: true,
   agentTools: true,
+  // On by default, and deliberately so: a column that reveals itself when the
+  // user just asked for a translation is doing what they asked. A user who
+  // wants the sidebar to stay put turns it off once and never sees it again.
+  autoReveal: true,
   defaultUrl: 'https://chat.deepseek.com/',
   captureIntervalMs: 2000,
   targetLanguage: 'zh-Hans',
-  translationEngine: 'youdao',
+  // Must match the Host schema's default. They were 'youdao' and 'auto' on
+  // different sides, so a client that never read /config silently fell back to
+  // one site for every sentence - and a user who touched the dropdown could never
+  // get back to automatic. The id is imported, not written: two literals are what
+  // let the two drift apart in the first place.
+  translationEngine: AUTO_ENGINE_ID,
 }
 
 /**
@@ -169,11 +206,415 @@ export function effectiveSettings(settings: SideBrowserSettings | undefined): Ef
     enabled: settings?.enabled ?? DEFAULT_SETTINGS.enabled,
     selectionPopup: settings?.selectionPopup ?? DEFAULT_SETTINGS.selectionPopup,
     agentTools: settings?.agentTools ?? DEFAULT_SETTINGS.agentTools,
+    autoReveal: settings?.autoReveal ?? DEFAULT_SETTINGS.autoReveal,
     defaultUrl: settings?.defaultUrl ?? DEFAULT_SETTINGS.defaultUrl,
     pollIntervalSeconds: (settings?.captureIntervalMs ?? DEFAULT_SETTINGS.captureIntervalMs) / 1_000,
     targetLanguage: settings?.targetLanguage ?? DEFAULT_SETTINGS.targetLanguage,
     translationEngine: settings?.translationEngine ?? DEFAULT_SETTINGS.translationEngine,
     shortcuts: settings?.shortcuts ?? '',
+  }
+}
+
+/* --- The live settings, as every surface sees them -------------------------- */
+
+/**
+ * Where a client-side override of one setting is kept.
+ *
+ * ## Why this exists at all
+ *
+ * `ctx.configForms` is served by no published DSH package, so on a real
+ * deployment the form is permanently `unavailable` and its `mutate` refuses.
+ * That left the auto-reveal switch *reading* from `/config` — which answers, and
+ * so showed a correct-looking "on" — while writing nowhere at all: a control
+ * that could not do anything, with no symptom a user could report.
+ *
+ * ## Why the Host is not asked to write it instead
+ *
+ * A plugin's config fields arrive as `Volatile<T>`, whose only method is
+ * `get()`. The owning runtime commits those references in place from the
+ * settings document, and nothing inside a plugin can write one — the Host's web
+ * server contributes request handlers, not a settings service. There is no Host
+ * route that could make this durable, and inventing one that silently did
+ * nothing would be worse than the honest fallback.
+ *
+ * ## What it does and does not buy
+ *
+ * An override follows this GUI, on this machine, in this browser profile: it
+ * survives a reload and a restart, which is what "my setting was ignored" needs.
+ * It does not follow an account to another machine, and it never reaches the
+ * Host — so a deployment that would rather set this in `settings.yaml` still
+ * can, and that value is used whenever no override is present.
+ */
+const OVERRIDE_KEY = 'dsh-sidebrowser:overrides'
+
+/** Listeners held for the module's own overrides, which the form cannot announce. */
+const overrideListeners = new Set<(settings: EffectiveSettings) => void>()
+
+/**
+ * This module's own subscription to the feed.
+ *
+ * Held so that a Host publish is heard **whether or not a surface is mounted**.
+ * Listening only through `useLiveSettings` would make the display cache's
+ * lifetime depend on whether a React tree happened to be listening — and the
+ * readers that matter most here, the reveal watcher and the popup's trigger,
+ * are not React components at all.
+ */
+let feedDisposer: (() => void) | undefined
+
+/** Listen once, for as long as a feed is bound. */
+function listenToFeed(): void {
+  if (feedDisposer !== undefined) return
+  feedDisposer = settingsFeed.subscribe(() => {
+    // The Host has re-read its document and announced it. The window the display
+    // cache was covering is closed, and whatever it held is now either confirmed
+    // by that read or contradicted by it — either way the fresh value is the one
+    // to show.
+    pendingRemote = {}
+    publishOverrides()
+  })
+}
+
+/**
+ * The settings every surface reads, assigned once by `apply`.
+ *
+ * This module owns it rather than `surfaces.tsx` because it owns the shape: the
+ * selection popup needs to read a setting and cannot import the surface that
+ * renders it without an import cycle, so the shared face lives with the type it
+ * produces. It is empty until `apply` binds it, and every reader tolerates that.
+ */
+let settingsFeed: SettingsSubscription = {
+  read: () => ({}),
+  subscribe: () => () => {},
+}
+
+/** The bound form every surface writes through, assigned alongside the feed. */
+let settingsForm: ConfigFormFace<SideBrowserSettings> | undefined
+
+/**
+ * The Host's own settings write API, when this shell serves one.
+ *
+ * `ctx.remote` is optional — it is absent in older shells and in any context
+ * that never loaded the settings controller — so this is resolved structurally
+ * at apply time and every call is guarded. Absent means "try the next thing",
+ * never an error.
+ */
+let remoteWriter: RemoteSettingsWriter | undefined
+
+/**
+ * Values just written to the Host, held in memory only.
+ *
+ * The Host's `/config` is read once, when the plugin applies, so a durable write
+ * is invisible to every reader until the next reload. Without this the switch
+ * would visibly refuse to move after a save that actually worked — the same
+ * class of bug this module exists to fix, wearing the opposite face. It is never
+ * persisted and never survives a reload, at which point `/config` answers with
+ * the Host's real value, so this is a display cache rather than a second source
+ * of truth.
+ *
+ * Its life ends the moment the truth arrives, not the next time the user writes:
+ * the feed announcing fresh values *is* the Host re-reading its document, and
+ * from that point the fresh read is the answer. A cache that outlived that would
+ * be a second source of truth after all.
+ *
+ * Note that this cannot be decided by comparing values. The feed's copy is
+ * stale in exactly the window this cache covers — it holds the value from
+ * *before* the write — so a mismatch is the normal case and comparing would
+ * discard the cache in precisely the moment it is needed.
+ *
+ * Only a **successful** write puts anything here. A failed write leaves the
+ * switch showing what is actually in effect, which is the honest outcome.
+ */
+let pendingRemote: Record<string, unknown> = {}
+
+/** The Host's write API for one profile settings namespace. */
+export interface RemoteSettingsWriter {
+  /**
+   * Write one patch into a namespace and persist it to the profile document.
+   *
+   * Only volatile fields are accepted and anything else is refused by the Host,
+   * which is exactly the whitelist wanted here: this cannot become a way to
+   * rewrite arbitrary configuration.
+   * @param namespace - the profile entry id, which is this plugin's row id.
+   * @param patch - the fields to set.
+   * @param expectedRevision - the revision read, for conflict detection.
+   */
+  update: (namespace: string, patch: Record<string, unknown>, expectedRevision?: number) => Promise<unknown>
+}
+
+/**
+ * Read the overrides this GUI is holding locally.
+ *
+ * Every step tolerates a hostile value: storage can be disabled, full, or hold
+ * JSON written by an older build. None of those is a reason for the panel to
+ * fail to render, so each falls through to the next source instead.
+ * @returns the stored overrides, or none when storage is unusable.
+ */
+function readOverrides(): SideBrowserSettings {
+  try {
+    if (typeof localStorage === 'undefined') return {}
+    const raw = localStorage.getItem(OVERRIDE_KEY)
+    if (raw === null || raw === '') return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    const out: Record<string, unknown> = {}
+    for (const [field, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+        out[field] = value
+      }
+    }
+    return out as SideBrowserSettings
+  } catch {
+    return {}
+  }
+}
+
+/** Announce an override, because the form this value bypassed will not. */
+function publishOverrides(): void {
+  const current = readEffectiveSettings()
+  for (const listener of [...overrideListeners]) listener(current)
+}
+
+/**
+ * Point every surface at the settings this client resolved.
+ *
+ * Read and write in one call because they must never disagree: a surface that
+ * read from one form and wrote to another would show a toggle that does not
+ * save, and nothing about that failure would look like a wiring mistake.
+ * @param feed - the resolved subscription.
+ * @param form - the form it was built from.
+ * @param remote - the Host's write API, when this shell serves one.
+ */
+export function bindSettingsFace(
+  feed: SettingsSubscription,
+  form: ConfigFormFace<SideBrowserSettings>,
+  remote?: RemoteSettingsWriter,
+): void {
+  settingsFeed = feed
+  settingsForm = form
+  remoteWriter = remote
+  // Watch the feed from here rather than from each surface, so a publish is
+  // heard even when nothing is mounted.
+  listenToFeed()
+}
+
+/**
+ * Release the bound settings, so a rebuilt bundle does not keep writing into a
+ * form belonging to a dead fiber.
+ * @returns nothing.
+ */
+export function releaseSettingsFace(): void {
+  feedDisposer?.()
+  feedDisposer = undefined
+  settingsFeed = { read: () => ({}), subscribe: () => () => {} }
+  settingsForm = undefined
+  remoteWriter = undefined
+  // A reload re-reads `/config`, which now answers with whatever the Host
+  // actually stored, so the display cache has nothing left to hold.
+  pendingRemote = {}
+  overrideListeners.clear()
+}
+
+/**
+ * The settings the Host holds, with nothing of this GUI's own applied.
+ *
+ * Exposed for tests that assert the Host's values actually reach the browser
+ * half; production code reads {@link readEffectiveSettings} instead.
+ * @returns the Host's stored settings.
+ */
+export function readCurrentSettings(): SideBrowserSettings {
+  return settingsFeed.read()
+}
+
+/**
+ * The effective settings right now.
+ *
+ * Merged in the order a reader should believe them: the Host's own values, then
+ * this GUI's durable overrides, then anything just written to the Host that
+ * `/config` has not been re-read for yet.
+ * @returns the settings with defaults applied.
+ */
+export function readEffectiveSettings(): EffectiveSettings {
+  return effectiveSettings({ ...settingsFeed.read(), ...readOverrides(), ...pendingRemote })
+}
+
+/**
+ * Observe effective-settings changes, for callers that live outside React.
+ *
+ * The popup host re-renders from its own root, so it needs a subscription it
+ * can hold and drop in an effect rather than a hook it cannot call.
+ * @param listener - called with the new settings on every change.
+ * @returns the unsubscribe.
+ */
+export function subscribeSettings(listener: (settings: EffectiveSettings) => void): () => void {
+  // The feed is watched once, by this module (see `listenToFeed`); a surface
+  // only ever needs the notification, and duplicating the subscription here
+  // would mean the cache's lifetime depended on who happened to be listening.
+  overrideListeners.add(listener)
+  return () => { overrideListeners.delete(listener) }
+}
+
+/**
+ * Subscribe a component to the plugin's live settings.
+ *
+ * Returns the *effective* shape rather than the partial stored one so a caller
+ * gets a total value: no consumer has to remember that `defaultUrl` may be
+ * absent, that `autoReveal` may be absent, or that the capture interval is
+ * stored in milliseconds and used in seconds.
+ * @returns the settings with every field defaulted and units converted.
+ */
+export function useLiveSettings(): EffectiveSettings {
+  const [settings, setSettings] = useState<EffectiveSettings>(readEffectiveSettings)
+  useEffect(() => subscribeSettings(setSettings), [])
+  return settings
+}
+
+/** What a write did, and therefore what the UI may honestly claim about it. */
+export type SettingsWrite =
+  /** The Host persisted it, through its own settings API. */
+  | { ok: true; where: 'remote' }
+  /** The deployment accepted it, through the settings form. */
+  | { ok: true; where: 'form' }
+  /** It is stored, but only in this GUI on this machine. */
+  | { ok: true; where: 'local' }
+  /** It was stored nowhere, and the UI has to say so. */
+  | { ok: false; reason: 'no-form' | 'unavailable' | 'refused' | 'failed' }
+
+/**
+ * Write one setting, and report exactly what happened to it.
+ *
+ * Three destinations, most durable first.
+ *
+ * 1. **The Host's settings API** (`ctx.remote.settings`), when this shell
+ *    serves one. It persists to the profile document, so the choice follows the
+ *    profile to another machine — which is what a user means by "I turned that
+ *    on" — and it accepts only volatile fields, so it cannot be turned into an
+ *    arbitrary configuration write.
+ * 2. **The settings form**, when the deployment serves one.
+ * 3. **This GUI's own storage**, and *only* then. It survives a reload on this
+ *    machine, it never reaches the Host, and the UI says so in those words —
+ *    because a switch that silently saved to the wrong place is the exact
+ *    failure this replaced.
+ *
+ * Every path is guarded and every failure falls through to the next, so a
+ * missing service is a step rather than a crash.
+ *
+ * @param field - the Host schema field to write.
+ * @param value - the value to store.
+ * @returns where it landed, or why it did not land.
+ */
+export async function writeSetting(field: string, value: unknown): Promise<SettingsWrite> {
+  // Derived rather than repeated, so the namespace a write goes to cannot drift
+  // away from the row this plugin is actually registered as. The last resort
+  // keeps a build whose list is somehow empty writing nowhere at all.
+  const namespace = SETTINGS_ENTRY_IDS[0] ?? SETTINGS_NAMESPACE
+  const remote = await writeThroughHost(namespace, field, value)
+  if (remote !== undefined) return remote
+  if (settingsForm === undefined) return storeOverride(field, value)
+  const snapshot = settingsForm.getSnapshot()
+  if (snapshot.status === 'unavailable') return storeOverride(field, value)
+  try {
+    const revision = (snapshot as FormSnapshot<SideBrowserSettings> & { revision?: number }).revision ?? 0
+    const accepted = await settingsForm.mutate([{ field, op: 'set', value }], revision)
+    // A form that is served but read-only refuses without throwing. That is the
+    // "configuration is managed for you" deployment, and it still deserves a
+    // working switch rather than a dead one.
+    return accepted ? { ok: true, where: 'form' } : storeOverride(field, value)
+  } catch {
+    return storeOverride(field, value)
+  }
+}
+
+/**
+ * Write through the Host's own settings API, if this shell has one.
+ *
+ * `undefined` means "not attempted" or "refused", and both mean the caller
+ * should try the next path. Nothing here throws: `ctx.remote` is optional, its
+ * `update` may be missing, and a shell that refuses the write must leave the
+ * panel working rather than break it.
+ *
+ * The revision is deliberately passed as `undefined`. The shipped
+ * `dsh-client-ui-agent-preset` writes through this exact API the same way, and a
+ * revision this client cannot read correctly is worse than no revision at all:
+ * it would reject every write and reproduce the dead switch. `autoReveal` is
+ * volatile, which is the Host's own precondition for accepting the field.
+ * @param namespace - the profile entry id.
+ * @param field - the field to set.
+ * @param value - the value to store.
+ * @returns the outcome, or undefined when this path is not available.
+ */
+async function writeThroughHost(
+  namespace: string,
+  field: string,
+  value: unknown,
+): Promise<SettingsWrite | undefined> {
+  if (remoteWriter === undefined) return undefined
+  try {
+    const result = await remoteWriter.update(namespace, { [field]: value }, undefined)
+    // A resolved call is the success signal this API offers; an explicit
+    // `false` is the only refusal it documents.
+    if (result === false) return undefined
+    pendingRemote = { ...pendingRemote, [field]: value }
+    publishOverrides()
+    return { ok: true, where: 'remote' }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Store one override locally, then prove it is there.
+ * @param field - the field to store.
+ * @param value - the value to store.
+ * @returns the outcome, verified by reading the value back.
+ */
+function storeOverride(field: string, value: unknown): SettingsWrite {
+  let existing: Record<string, unknown>
+  try {
+    const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(OVERRIDE_KEY)
+    const parsed: unknown = raw === null || raw === '' ? {} : JSON.parse(raw)
+    existing = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? { ...(parsed as Record<string, unknown>) }
+      : {}
+  } catch {
+    // Unreadable storage cannot be added to, and overwriting whatever is there
+    // with a fresh document would destroy settings the user still has.
+    return { ok: false, reason: 'failed' }
+  }
+  existing[field] = value
+  try {
+    if (typeof localStorage === 'undefined') return { ok: false, reason: 'unavailable' }
+    localStorage.setItem(OVERRIDE_KEY, JSON.stringify(existing))
+  } catch {
+    // A full or disabled store throws here — the ordinary case in a private
+    // window with storage blocked, and one the switch must report.
+    return { ok: false, reason: 'unavailable' }
+  }
+  // The read-back is the whole point of this function.
+  const stored = readOverrides() as unknown as Record<string, unknown>
+  if (stored[field] !== value) return { ok: false, reason: 'failed' }
+  publishOverrides()
+  return { ok: true, where: 'local' }
+}
+
+/**
+ * Drop one field's local override, so the Host's value applies again.
+ * @param field - the field to release.
+ * @returns whether an override was there to release.
+ */
+export function clearOverride(field: string): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false
+    const raw = localStorage.getItem(OVERRIDE_KEY)
+    const parsed: unknown = raw === null || raw === '' ? {} : JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false
+    const next = { ...(parsed as Record<string, unknown>) }
+    if (!(field in next)) return false
+    delete next[field]
+    localStorage.setItem(OVERRIDE_KEY, JSON.stringify(next))
+    publishOverrides()
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -211,7 +652,7 @@ function format(value: unknown): string {
 export function createSettingsSubscription(
   form: ConfigFormFace<SideBrowserSettings>,
 ): SettingsSubscription {
-  const listeners = new Set<(settings: SideBrowserSettings) => void>()
+  const listeners = new Set<(settings: EffectiveSettings) => void>()
   let current = effectiveSettings(form.getSnapshot().value)
 
   const publish = (): void => {
@@ -419,6 +860,13 @@ export function SideBrowserSettingsCard(props: SettingsCardProps): React.ReactEl
             disabled={!snapshot.writable}
             onChange={next => { edit('agentTools', String(next)) }}
           />
+          <ToggleField
+            label={t('settings.autoReveal')}
+            hint={t('settings.autoRevealHint')}
+            checked={draft('autoReveal', String(value.autoReveal)) === 'true'}
+            disabled={!snapshot.writable}
+            onChange={next => { edit('autoReveal', String(next)) }}
+          />
           <TextField
             label={t('settings.defaultUrl')}
             hint={t('settings.defaultUrlHint')}
@@ -440,7 +888,7 @@ export function SideBrowserSettingsCard(props: SettingsCardProps): React.ReactEl
             hint={t('settings.translationEngineHint')}
             text={draft('translationEngine', value.translationEngine)}
             disabled={!snapshot.writable}
-            options={TRANSLATION_ENGINES.map(engine => ({ value: engine.id, label: engine.name }))}
+            options={[{ value: AUTO_ENGINE_ID, label: t('settings.translationEngineAuto') }, ...TRANSLATION_ENGINES.map(engine => ({ value: engine.id, label: engine.name }))]}
             onChange={next => { edit('translationEngine', next) }}
           />
           <SelectField
@@ -602,6 +1050,7 @@ export function validate(field: string, text: string): unknown | null | undefine
   switch (field) {
     case 'selectionPopup':
     case 'agentTools':
+    case 'autoReveal':
     case 'enabled':
       if (trimmed === 'true' || trimmed === '') return true
       if (trimmed === 'false') return false
@@ -623,6 +1072,9 @@ export function validate(field: string, text: string): unknown | null | undefine
       return isUsableUrl(trimmed) ? trimmed : undefined
     case 'translationEngine':
       if (trimmed === '') return null
+      // uto is a real choice, not an absent one: without it here the card would
+      // have called its own default invalid and refused to save it.
+      if (trimmed === AUTO_ENGINE_ID) return trimmed
       return TRANSLATION_ENGINES.some(engine => engine.id === trimmed) ? trimmed : undefined
     case 'targetLanguage':
       if (trimmed === '') return null

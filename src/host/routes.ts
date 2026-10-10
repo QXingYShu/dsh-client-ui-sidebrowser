@@ -35,6 +35,7 @@ import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { BrowserError, BROWSER_SHORTCUTS, type BrowserDriver } from '../browser/driver.ts'
 import type { ScreenshotStream } from '../browser/screenshot-stream.ts'
+import { readBrowserActivity } from './agent-tools.ts'
 
 /** URL prefix shared by every side-browser route. */
 export const SIDEBROWSER_API_PREFIX = '/api/sidebrowser'
@@ -240,10 +241,25 @@ function failureOf(error: unknown): { status: number, body: Record<string, unkno
 }
 
 /**
+ * The browser-level liveness the `/state` route reports.
+ *
+ * Deliberately the smallest shape that answers "is the Host doing something to
+ * the browser right now?" — a relaunch blanks the panel for seconds, and a user
+ * watching a blank rectangle has no way to tell a deliberate restart from a
+ * crash. Kept structural so this file stays independent of the bridge.
+ */
+export interface RestartState {
+  /** Whether Chrome is being relaunched right now (a scale-factor or window change). */
+  isRestarting: () => boolean
+}
+
+/**
  * Build every `/api/sidebrowser/*` route.
  *
  * @param driver - the browser controller backing the routes.
  * @param stream - the screenshot stream the client polls for its live view.
+ * @param readConfig - the Host's resolved plugin config, served to the client half at startup.
+ * @param live - optional browser-level liveness, so the panel can explain a blank panel.
  * @returns the routes, ready to hand to `ctx.webServer.register`.
  */
 export function makeSidebrowserRoutes(
@@ -251,6 +267,8 @@ export function makeSidebrowserRoutes(
   stream: ScreenshotStream,
   /** The Host's resolved plugin config, served to the client half at startup. */
   readConfig?: () => Record<string, unknown>,
+  /** Optional: omitted when the live view is not wired, and then the panel never reports a restart. */
+  live?: RestartState,
 ): WebRoute[] {
   /**
    * The browser half's last self-report.
@@ -389,11 +407,58 @@ export function makeSidebrowserRoutes(
     report: lastClientReport ?? null,
   }))
 
-  const state = get('state', async () => ({
-    ok: true,
-    shortcuts: BROWSER_SHORTCUTS,
-    ...(await driver.snapshot()),
-  }))
+  /**
+   * Whether the agent has touched the browser since the panel last looked.
+   *
+   * The panel polls this while it is COLLAPSED, which is the only case where it
+   * cannot know: when the agent drives the page, the user is looking at the
+   * conversation, and the sidebar is the only place the work is visible. A
+   * monotonic counter is the whole protocol — the panel remembers the number it
+   * last saw and reveals itself when it changes.
+   *
+   * The conversation the activity belongs to rides along in `sessionId`, so a
+   * panel can tell whether the counter moved because ITS conversation drove the
+   * browser or because another one did. Without it every panel revealed on every
+   * conversation's tool call, which is the reported "the agent opens a page and it
+   * appears in some other chat's sidebar".
+   *
+   * Deliberately the cheapest route in this file. It is polled every couple of
+   * seconds for as long as the sidebar is closed, so it reads two values out of
+   * memory and does no driver work, no `snapshot()`, and no browser I/O. That
+   * also means it cannot park: there is no await that can go unsettled, so the
+   * request always ends with its answer rather than holding a socket open — the
+   * property the collapsed panel depends on, since it may be closed at any
+   * moment.
+   */
+  const reveal = get('reveal', async () => ({ ok: true, ...readBrowserActivity() }))
+
+  const state = get('state', async () => {
+    // Read as a level, not from a subscription: a client that attached while a
+    // restart was already in flight must see `true` on its first poll rather
+    // than wait for the next change. Absent (no live view wired) reads as false,
+    // which is exactly what an unwired panel should show.
+    const restarting = live?.isRestarting() === true
+    // The snapshot is read inside its own guard, and this is not defensive
+    // noise: during a relaunch the driver is being torn down and rebuilt, so the
+    // snapshot cannot succeed — and a throw here would replace the whole answer
+    // with an error, taking the one field that explains the blank panel with it.
+    // A panel told "the browser is restarting" needs no snapshot to act on, and
+    // the next poll, seconds later, gets the real one.
+    try {
+      return { ok: true, shortcuts: BROWSER_SHORTCUTS, restarting, ...(await driver.snapshot()) }
+    } catch (error) {
+      if (!restarting) throw error
+      return {
+        ok: true,
+        shortcuts: BROWSER_SHORTCUTS,
+        restarting,
+        phase: 'starting',
+        url: '',
+        title: '',
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  })
 
   /**
    * Show or hide the real Chrome window.
@@ -531,6 +596,10 @@ export function makeSidebrowserRoutes(
       ...(await driver.extractText({
         ...(maxChars === undefined ? {} : { maxChars }),
         includeInventory: readBoolean(body, 'includeInventory') === true,
+        // A caller that is asking about the newest content (the panel verifying
+        // its own insert, the DeepSeek bridge looking for the latest turn) must
+        // say so, or a long page answers about its top instead.
+        ...(readBoolean(body, 'fromEnd') === true ? { fromEnd: true } : {}),
       }, readString(body, 'tabId'))),
     }
   })
@@ -632,5 +701,38 @@ export function makeSidebrowserRoutes(
     }
   })
 
-  return [config, state, clientReport, clientReportState, windowMode, navigate, back, forward, reload, tabs, openTab, closeTab, selectTab, screenshot, frame, text, click, type, key, scroll, evalSafe]
+  // The route table. Grouped by what the caller is, because the flat list reads
+  // as twenty-three unrelated names and the grouping is the only thing that says
+  // which ones the panel polls and which ones it only calls deliberately:
+  //
+  // - configuration and state the panel reads at startup
+  // - client self-reporting, for diagnosing a blank panel from the Host side
+  // - the panel's live view: `frame` (polled) and `reveal` (polled, trivial)
+  // - the controls the panel and the user drive the page with
+  // - the named "safe operations" surface, which is all of the above without a
+  //   raw-eval escape hatch (see the note on `evalSafe`)
+  return [
+    config,
+    state,
+    clientReport,
+    clientReportState,
+    windowMode,
+    navigate,
+    back,
+    forward,
+    reload,
+    tabs,
+    openTab,
+    closeTab,
+    selectTab,
+    screenshot,
+    frame,
+    reveal,
+    text,
+    click,
+    type,
+    key,
+    scroll,
+    evalSafe,
+  ]
 }

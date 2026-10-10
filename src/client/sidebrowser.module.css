@@ -115,6 +115,13 @@
   background: var(--dsw-alias-state-warn-primary);
 }
 
+/* A relaunch borrows `starting`'s amber: it is the same "the browser is coming
+   back" situation, and reusing the token keeps the panel from growing a colour
+   that means the same thing twice. */
+.statusDot[data-phase='busy'] {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
 .statusDot[data-phase='closed'],
 .statusDot[data-phase='unavailable'] {
   background: var(--dsw-alias-state-error-primary);
@@ -172,6 +179,199 @@
   font-size: 12px;
 }
 
+/* --- Interactive live surface ------------------------------------------------
+ *
+ * The polled `.frame` above is a picture of a page; this is the page. The
+ * Host lays the page out at exactly this box's size, so the frame inside it is
+ * painted 1:1 with no `object-fit` letterboxing — which is what makes the text
+ * crisp instead of merely small.
+ *
+ * These rules are additive: `.viewport` and `.frame` still exist and still
+ * style the polled fallback, because a Host that does not serve `/live` still
+ * has to show something.
+ */
+
+.liveSurface {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: hidden;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  outline: none;
+  /* The system cursor is left showing. It used to be hidden and replaced with a
+     hand-drawn dot, which is a worse answer on every axis: the real cursor has
+     the right hotspot, moves with the OS, and already proves "did my pointer
+     move?" locally. What it cannot say is "did my click register?", because that
+     answer comes back over a socket in a later frame — so only that is drawn
+     now, as `.pressRing`. */
+  cursor: default;
+  /* A touch drag must scroll the page in the frame, not this sidebar column;
+     the wheel equivalent is the non-passive listener in live-surface.tsx. */
+  touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* Until the socket is streaming, the polled `<img>` underneath is the thing the
+   user is looking at, and a transparent box must not sit on top of it. */
+.liveSurface[data-live='false'] {
+  pointer-events: none;
+}
+
+.liveSurface:focus-visible {
+  outline: 1px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -1px;
+}
+
+/*
+ * The editing host the operating system input method composes into.
+ *
+ * One pixel, transparent, and pinned to wherever the user last clicked. It exists
+ * because an IME cannot start a composition on a `div`: with the surface itself
+ * focused, the first letter of a Chinese composition had nowhere to compose, and
+ * the panel spent that letter opening its typing strip instead. The user saw that
+ * as having to type an English letter first, with a strip appearing on top of the
+ * field they were typing into.
+ *
+ * The requirement on it is exactly two things at once, and they pull in opposite
+ * directions: it must be a REAL editing host — an input method only composes into
+ * something it can focus and read a caret position out of — and it must be
+ * completely invisible. That rules out the obvious ways of hiding an element
+ * (`visibility: hidden`, `display: none`) because both make it unfocusable too,
+ * and it rules out the obvious ways of making it small (`width: 0`) because an
+ * editing host with no box has no caret rect, and the OS then draws its candidate
+ * window at the corner of the window instead of at the text.
+ *
+ * So: one pixel, transparent, no border, no background, no caret, no scrollbar.
+ * The one thing the user sees on top of the page is their own candidate window.
+ */
+.keyboardSink {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  /* No padding or border, so the 1px box is all the element occupies and the
+     caret offset inside it is the click position exactly. A textarea's default
+     padding would move the candidate window down and right by a few pixels. */
+  margin: 0;
+  padding: 0;
+  border: 0;
+  /* Both spellings, because a UA stylesheet sets the longhand on some builds and
+     the shorthand on others, and a textarea's default background is a visible
+     white box the moment opacity stops being the only thing hiding it. */
+  background: transparent;
+  background-color: transparent;
+  color: transparent;
+  /* The caret is drawn by the compositor rather than by the page's paint, so
+     `opacity: 0` does not necessarily hide it. Nothing about this element may be
+     visible, including the caret the user never asked to see. */
+  caret-color: transparent;
+  outline: none;
+  resize: none;
+  /* `overflow: hidden` and no scrollbar: an editing host that is one pixel tall
+     would otherwise grow a scrollbar the first time text lands in it, and a
+     scrollbar is a visible object. */
+  overflow: hidden;
+  scrollbar-width: none;
+  opacity: 0;
+  /* No pointer events: the user clicks the page, and the surface's own handler
+     decides where the keyboard belongs. */
+  pointer-events: none;
+  /* Above the frame so nothing paints over the caret the OS reads; it is
+     invisible either way and cannot receive a click. */
+  z-index: 2;
+  /* A focused textarea gets a UA focus ring in some engines regardless of
+     `outline: none` above being scoped to the base rule, and a 1px blue ring at
+     the click point is precisely the artifact this class exists to prevent. */
+  appearance: none;
+}
+
+.keyboardSink:focus,
+.keyboardSink:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.liveFrame {
+  display: block;
+  /* 1:1, deliberately NOT `contain`: the Host renders the page at this exact
+     pixel size, so fitting it inside the box would only ever add bars. When the
+     page has been widened past the box — 960 CSS px of content in a 564 px
+     sidebar — the element is still 100% of the box, and that *is* the scale
+     factor; `object-fit: fill` then keeps the picture undistorted because the
+     scale is uniform in both axes. */
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  /* The frame is already at native resolution for this box, so the browser's
+     smoother would only soften it. */
+  image-rendering: auto;
+  user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+  /* No fade.
+   *
+   * There used to be a 140ms opacity animation here, on the reasoning that a
+   * widening mounts a fresh image and the picture should arrive at its new scale
+   * rather than snapping to it. It made each new frame translucent, so whatever
+   * was behind it showed through — a crossfade between two different scroll
+   * positions, i.e. a smear at exactly the moment the wheel is moving.
+   *
+   * The element is also no longer remounted per frame, so the continuity the fade
+   * was imitating is now native: a browser holds an `<img>`'s previous picture on
+   * screen until the next source is decoded, which is what the panel needs and what
+   * remounting was destroying. */
+}
+
+/* The press feedback, and the only thing this surface draws over the page.
+ *
+ * A ring rather than a filled dot, because it is drawn *around* the system
+ * cursor while the button is down and fades the moment it comes up — so it
+ * answers "did that register?" without ever pretending to be the pointer.
+ *
+ * Note what it deliberately cannot be: the page's own cursor. What is on screen
+ * is a JPEG, so the page has no way to reach the panel's cursor at all, and
+ * mirroring the real shape would mean asking the Host to read the computed
+ * cursor under the pointer and apply it here — a round trip per hover. That is a
+ * feature to build deliberately, not a detail to fake. */
+.pressRing {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border: 2px solid var(--dsw-alias-state-business-primary);
+  border-radius: 50%;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: pressRingFade 220ms ease-out forwards;
+}
+
+/* Held down: a firm ring. Released: it contracts and goes. */
+.pressRing[data-phase='down'] {
+  opacity: 0.85;
+  animation: pressRingHold 60ms ease-out forwards;
+}
+
+@keyframes pressRingHold {
+  from { transform: inherit; opacity: 0; }
+  to { opacity: 0.85; }
+}
+
+@keyframes pressRingFade {
+  from { opacity: 0.85; }
+  to { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pressRing,
+  .pressRing[data-phase='down'] {
+    animation-duration: 1ms;
+  }
+}
+
 .hint {
   flex-shrink: 0;
   color: var(--dsw-alias-label-tertiary);
@@ -209,8 +409,16 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
-  max-width: 140px;
+  /* Allowed to shrink. The strip was `flex-shrink: 0` with an inline
+     `all: unset` on the label, and the two together disabled truncation
+     completely: `all` reset the overflow/text-overflow/white-space that the
+     label class sets, so a title never ellipsised, a chip never gave way, and a
+     handful of long URLs pushed the strip into a horizontal scrollbar. A chip now
+     takes what it can, its title ends in an ellipsis, and the full text is on
+     hover. */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 132px;
   padding: 2px 4px 2px 8px;
   border: 1px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-sm);
@@ -227,6 +435,18 @@
 }
 
 .tabChipLabel {
+  /* The button reset lives here rather than as an inline `all: unset`, which is
+     what defeated the truncation in the first place: a reset that reaches every
+     property also reaches the three that make an ellipsis appear. */
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -253,37 +473,12 @@
   color: var(--dsw-alias-label-primary);
 }
 
-/* --- Quick-launch shortcuts ------------------------------------------------ */
+/* --- Settings-card field inputs -------------------------------------------- */
 
-.shortcuts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.shortcutButton {
-  padding: 2px 8px;
-  border: 1px solid var(--dsw-alias-border-l3);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.shortcutButton:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
-}
-
-.shortcutForm {
-  display: flex;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
+/* Named for what it used to style — the quick-launch form's address field, now
+   gone from the panel. The settings card still renders every one of its text,
+   select and textarea fields with this class, so it stays despite the rename
+   never having been worth the churn. */
 .shortcutInput {
   flex: 1;
   min-width: 0;
@@ -322,6 +517,15 @@
 
 /* --- Page text view -------------------------------------------------------- */
 
+/* The re-read control for the text view, in a row of its own directly above it.
+   It used to live in a form at the foot of the panel, next to an address field
+   that had nothing to do with tabs. */
+.textBar {
+  display: flex;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
 .textView {
   flex: 1;
   min-height: 0;
@@ -343,6 +547,241 @@
 
 .collapsed {
   flex: 0 0 auto;
+}
+
+/* --- Typing strip ---------------------------------------------------------- */
+
+/* The strip is a real editable input, which is the only kind an input method
+   will compose into at all — and it lives under the toolbar rather than at the
+   foot of the panel because the bottom was cleared on the user's request and
+   this control is usually closed anyway. */
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 6px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  /* The strip is dragged by its handle, so it has to be positioned — a
+     `transform` on a static element is applied, but the offset would then be
+     expressed against a box that other rules can move. `relative` keeps the
+     translated offset a delta from the place the layout put it, which is what
+     makes the strip follow the panel when the sidebar is resized. */
+  position: relative;
+  /* A dragged strip must be allowed to reach the panel's edges rather than being
+     clipped by whatever contains it. */
+  z-index: 3;
+}
+
+/* Once moved, the strip is lifted off its resting place so a user can see that it
+   is floating rather than part of the layout — otherwise a strip that overlaps the
+   toolbar reads as a rendering fault. */
+.composer[data-dragged='true'] {
+  box-shadow: var(--dsw-shadow-md, 0 4px 12px rgb(0 0 0 / 18%));
+}
+
+/*
+ * The bar the strip is dragged by.
+ *
+ * `touch-action: none` is load-bearing rather than defensive: without it a touch
+ * drag is claimed by the browser as a scroll and the strip never moves on a
+ * tablet, which is exactly the class of input most likely to want a movable
+ * control. `cursor: grab` is the whole affordance on a desktop — the bar has no
+ * visible control of its own, and a bar that looks like decoration is a bar nobody
+ * thinks to drag.
+ */
+.composerHandle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 14px;
+  margin: -2px 0 0;
+  border-radius: var(--dsw-radius-sm);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.composerHandle:active {
+  cursor: grabbing;
+}
+
+.composerHandle:hover {
+  background: var(--dsw-alias-bg-layer-3, rgb(127 127 127 / 12%));
+}
+
+/* The grip: three dots, the conventional sign for "this is a handle". A CSS shape
+   rather than an icon so it inherits the theme's colour and needs no asset. */
+.composerGrip {
+  width: 26px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--dsw-alias-border-l3);
+}
+
+.composerHandle:hover .composerGrip {
+  background: var(--dsw-alias-label-tertiary);
+}
+
+/* The reset control, which appears only after the strip has actually been moved. */
+.composerHandleButton {
+  appearance: none;
+  border: 0;
+  padding: 0 4px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.composerHandleButton:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-3, rgb(127 127 127 / 12%));
+}
+
+
+.composerInput {
+  width: 100%;
+  min-height: 44px;
+  max-height: 160px;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-specific-input-major);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+
+.composerInput:focus {
+  border-color: var(--dsw-alias-state-business-primary);
+}
+
+.composerActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+/* What became of the last send. The "not found" case is the one that matters: a
+   controlled input can swallow the text, and a silent success would leave the
+   user believing they had typed into the page. */
+.composerNote {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.composerNote[data-tone='ok'] {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.composerNote[data-tone='bad'] {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+/* The inconclusive outcome: the write was accepted but the page could not be
+   read back. Coloured differently from both success and failure on purpose — a
+   warning tone is the honest rendering of "this could have gone either way". */
+.composerNote[data-tone='unknown'] {
+  color: var(--dsw-alias-state-warning-primary, #b26a00);
+}
+
+/* --- Left-sidebar footer row ------------------------------------------------ */
+
+/*
+ * The footer row holds the open button and the auto-reveal switch side by side.
+ * They are one row rather than two rail contributions because they are one
+ * decision surface: the switch modifies what the button beside it does, and
+ * splitting them across two entries would make the relationship a guess.
+ *
+ * In the 56px rail the switch drops its label entirely and keeps the glyph, its
+ * `title` and its `aria-label`. A visible word there would either be clipped or
+ * would widen the rail, and both are worse than an icon with a tooltip.
+ */
+
+.footerRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.footerToggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 4px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.footerToggle:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+/* The on state is a colour swap plus the hover surface, NOT the app's solid
+   button fill.
+   A fill was tried first and it rendered as an unreadable black block: the
+   fill token is theme-dark, and pairing it with `--dsw-alias-label-primary`
+   put dark text on a dark surface in the light theme. Both tokens used here
+   are ones this file already renders successfully elsewhere — the hover
+   background on `.iconButton`, the active colour on `.iconButtonActive` — so
+   the switch cannot land in a combination this app has never drawn. */
+.footerToggle[data-on='true'] {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 600;
+}
+
+/* Colour is not the only cue. The weight change is theme-independent, so the
+   state still reads when the accent and the surface are close in luminance. */
+.footerToggle[data-on='false'] {
+  font-weight: 400;
+}
+
+/* The outcome of a settings write, next to the switch that produced it.
+   It has to be visible: the switch this plugin shipped with could not write
+   anywhere at all, and the reason was invisible, so "clicked it and nothing
+   happened" was the only symptom a user could give. */
+.footerNote {
+  flex-shrink: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--dsw-alias-label-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.footerNote[data-tone='bad'] {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.footerNote[data-tone='ok'] {
+  color: var(--dsw-alias-state-success-primary);
 }
 
 /* --- Selection mini-popup -------------------------------------------------- */
@@ -413,14 +852,24 @@
   cursor: default;
 }
 
+/* The primary action is emphasised with the brand colour on the hover surface,
+   not with the app's solid button fill.
+   The fill was tried and it rendered the AI-explain button as an unreadable
+   black block: the fill token is theme-dark and `--dsw-alias-label-primary` is
+   dark text in the light theme, so dark text landed on a dark surface. The two
+   tokens used instead are ones this file already draws successfully, and the
+   weight change keeps the emphasis when the accent and the surface are close in
+   luminance. */
 .popupPrimary {
   border-color: var(--dsw-alias-state-business-primary);
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-button-primary-fill);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 600;
 }
 
 .popupPrimary:hover:not(:disabled) {
-  background: var(--dsw-alias-button-primary-hover);
+  background: var(--dsw-alias-button-elevated-fill);
+  color: var(--dsw-alias-state-business-primary);
 }
 
 .popupResult {
