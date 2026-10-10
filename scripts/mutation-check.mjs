@@ -133,6 +133,15 @@ const mutations = [
     replace: 'return { x: 0, y: 0, width: visual.clientWidth, height: visual.clientHeight, scale: 1 }',
   },
   {
+    // The default that was pinning the reported band: with it off, Chrome takes
+    // the region out of the compositor's existing surface, which during a scroll
+    // can be partly unrasterised.
+    name: 'driver: a capture reuses the compositor surface instead of producing one',
+    file: 'src/browser/driver.ts',
+    find: 'captureBeyondViewport: request.captureBeyondViewport ?? true,',
+    replace: 'captureBeyondViewport: false,',
+  },
+  {
     name: 'driver: frame capture asks for the renderer path',
     file: 'src/browser/driver.ts',
     find: '        fromSurface: true,',

@@ -782,12 +782,23 @@ describe('capturing one frame of an explicit region', () => {
     expect(captureParams(sendObject).fromSurface).toBe(true)
   })
 
-  it('never captures beyond the viewport unless asked', async () => {
-    // The live view shows one screen; a full-page capture would be a different
-    // picture at a different aspect ratio, and the default has to be the cheap,
-    // correct one.
+  it('captures beyond the viewport by default, which is what makes the picture finished', async () => {
+    // This test used to assert the opposite, and the assertion was pinning the
+    // defect. With `captureBeyondViewport` off, Chrome takes the region out of the
+    // surface the compositor already has, and during a scroll that surface can be
+    // partly unrasterised: measured interleaved through one gesture, 7 of 8 frames
+    // carried a band of the page's own background with it off and 0 of 8 with it
+    // on, at the same cost. The clip still decides the picture's size and place.
     const { driver, sendObject } = attachedDriver()
     await driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 } })
+    expect(captureParams(sendObject).captureBeyondViewport).toBe(true)
+  })
+
+  it('still lets a caller turn the beyond-viewport capture off', async () => {
+    // Kept reachable so the difference can be measured rather than argued about:
+    // the probe that established the default needs both settings from one caller.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 }, captureBeyondViewport: false })
     expect(captureParams(sendObject).captureBeyondViewport).toBe(false)
   })
 

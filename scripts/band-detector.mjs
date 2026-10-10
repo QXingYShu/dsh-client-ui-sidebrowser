@@ -114,6 +114,52 @@ export function createFrameJudge(evaluate) {
 }
 
 /**
+ * The mean per-channel difference between two frames, sampled, in RGB units.
+ *
+ * The measurement that answers "is this the same screen?". A capture parameter
+ * that makes pictures complete is worthless if it also changes WHICH screen they
+ * are of, and the two frames cannot be told apart by their size alone. Near zero
+ * means the same screen — measured 0.9 between a settled capture and a
+ * `captureBeyondViewport` capture at scrollY 2400 — while a different region of a
+ * page like this one gives tens of units.
+ *
+ * Sampled every 8th row and every 4th column, which is plenty: the question is
+ * "same screen or not", not "identical bytes".
+ * @param evaluate - runs one expression in the detector page.
+ * @param first - base64 JPEG of one frame.
+ * @param second - base64 JPEG of the other.
+ * @returns the mean difference as a number, or `undefined` when the two frames
+ *   are not the same size and so cannot be compared at all.
+ */
+export async function rowDifference(evaluate, first, second) {
+  await evaluate('window.__a = "data:image/jpeg;base64,' + first + '"')
+  await evaluate('window.__b = "data:image/jpeg;base64,' + second + '"')
+  const measured = await evaluate(`(async () => {
+    const load = async (src) => { const i = new Image(); i.src = src; await i.decode(); return i }
+    const [ia, ib] = [await load(window.__a), await load(window.__b)]
+    if (ia.naturalWidth !== ib.naturalWidth || ia.naturalHeight !== ib.naturalHeight) return 'SIZE-MISMATCH'
+    const W = ia.naturalWidth, H = ia.naturalHeight
+    const c = new OffscreenCanvas(W, H)
+    const g = c.getContext('2d', { willReadFrequently: true })
+    g.drawImage(ia, 0, 0)
+    const A = g.getImageData(0, 0, W, H).data
+    g.clearRect(0, 0, W, H)
+    g.drawImage(ib, 0, 0)
+    const B = g.getImageData(0, 0, W, H).data
+    let total = 0, rows = 0
+    for (let y = 0; y < H; y += 8) {
+      rows += 1
+      for (let x = 0; x < W; x += 4) {
+        const i = (y * W + x) * 4
+        total += Math.abs(A[i] - B[i])
+      }
+    }
+    return (total / rows / (W / 4)).toFixed(1)
+  })()`)
+  return measured === 'SIZE-MISMATCH' ? undefined : Number(measured)
+}
+
+/**
  * Draw a frame with a known band in it, for the detector's self-test.
  *
  * Synthesised in the page rather than shipped as a fixture image, so the "band"

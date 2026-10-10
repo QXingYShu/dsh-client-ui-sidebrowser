@@ -113,7 +113,7 @@ const pageOrigin = 'http://127.0.0.1:' + server.address().port
 const profile = mkdtempSync(join(tmpdir(), 'dsh-scrollgate-'))
 const { BrowserDriver, BrowserError } = await import('../src/browser/driver.ts')
 const { ScreencastBridge } = await import('../src/browser/screencast-bridge.ts')
-const { createFrameJudge, syntheticFrame } = await import('./band-detector.mjs')
+const { createFrameJudge, rowDifference, syntheticFrame } = await import('./band-detector.mjs')
 
 let driver
 const frames = []
@@ -233,11 +233,37 @@ try {
     await sleep(120)
   }
   let settledWorst = 0
+  const settledVerdicts = []
   for (const frame of settled) {
     const verdict = await judge(frame)
+    settledVerdicts.push(verdict)
     if (!verdict.failed && verdict.pct > settledWorst) settledWorst = verdict.pct
   }
   check(settledWorst < BAND_PCT_LIMIT, 'a capture of a SETTLED page is a finished picture', 'worst uniform run ' + settledWorst + '%')
+
+  // The two things that make the fix safe rather than lucky. A capture parameter
+  // that yields a complete picture is worthless if it also changes WHICH screen the
+  // picture is of, or how big it is: the panel would stretch it, or show the top of
+  // the document while the user is at the bottom.
+  const measured = settledVerdicts.find(verdict => !verdict.failed)
+  check(
+    // Rounded, because the emulated box is 536x757 CSS and the panel's ratio is
+    // 1.5: 757 * 1.5 is 1135.5 and Chrome produces 1136, which is the same
+    // rounding the driver's own sizing does. Comparing against the unrounded
+    // product failed on a correct frame.
+    measured !== undefined && measured.width === Math.round(PANEL.width * CHROME_DSF) && measured.height === Math.round(PANEL.height * CHROME_DSF),
+    'the frame is the size of the panel, so the clip still decides the picture',
+    measured === undefined ? 'nothing measured' : measured.width + 'x' + measured.height,
+  )
+  // Taken at the SAME settled position, with the flag off, as the reference: at rest
+  // that path was measured complete, so it is a fair statement of "this screen".
+  const plainAtRest = await driver.captureFrame({ quality: 85, captureBeyondViewport: false })
+  const moved = settled[0] === undefined ? undefined : await rowDifference(evaluate, settled[0], plainAtRest)
+  check(
+    moved !== undefined && moved < 5,
+    'and it is the screen the page is showing, not somewhere else',
+    moved === undefined ? 'the two frames are different sizes, so not comparable' : 'mean per-row difference ' + moved,
+  )
 
   // The gesture. Real wheel events through the real input path, deep enough to
   // reach the depths the fault was measured at.
@@ -301,22 +327,17 @@ try {
     process.exit(bandedFrames > 0 ? 0 : 1)
   }
 
-  // NOT asserted as zero, and the measurement is why.
+  // Absolute, and this went round a loop to get here.
   //
-  // The first version of this gate asserted exactly that, and it failed with 3 of
-  // 17 frames carrying a 52% white band - and looking at the saved frames showed
-  // they were real, not false positives. The settled control above is the
-  // explanation: a capture is a finished picture when the page is at rest and can
-  // be an unfinished one while it is moving, because rasterisation lags the scroll.
-  // The screencast does the same, which the child phase measures.
-  //
-  // So what the fallback buys is not "no bands". It is that a capture is always a
-  // fresh composite of ONE scroll position, where a screencast can present a
-  // surface assembled from two - which is the other half of the reported symptom,
-  // the frame with the page's footer drawn over its hero. That second shape is not
-  // what this gate measures; it is compared, not proven, and said so here rather
-  // than buried in a green tick.
-  console.log('      NOTE the band appears on BOTH paths while the page moves; the fallback does not remove it, it removes the stale composite')
+  // The first version asserted this, failed with 3 of 17 frames carrying a 52%
+  // white band, and the frames were saved and looked at - they were real. The
+  // settled control above explained them: a capture reusing the compositor's
+  // surface can be an unfinished picture while the page moves. The flag that makes
+  // Chrome produce the snapshot instead of reusing anything was then measured
+  // interleaved through one gesture: 7 of 8 frames banded with it off, 0 of 8 with
+  // it on, at the same cost - so the assertion is back, and it is the flag rather
+  // than the frame rate that pays for it.
+  check(bandedFrames === 0, 'no frame during the gesture carries a band of background', bandedFrames + ' of ' + during)
 
   // Control 2: the same gesture, in a child process, with the fallback disabled.
   // Without it a green run here would only mean "no band was seen".
@@ -348,13 +369,12 @@ try {
     console.log('          (' + off.frames + ' frames measured, worst uniform run ' + off.worstPct + '%)')
   } else {
     check(true, 'with the fallback disabled the same gesture reproduces the fault, which is what makes the source switch the cause of any difference', off.banded + ' of ' + off.frames + ' frames banded, worst ' + off.worstPct + '%')
-    // Reported, not asserted. Measured: the fallback has come out both better and
-    // worse than the screencast on this page across runs (4 of 17 against 1 of 22,
-    // and 3 of 17 against 2 of 22), which is what four events against one looks
-    // like: the difference is not distinguishable from noise at this sample size,
-    // and an assertion built on it would fail on a coin toss.
-    console.log('      COMPARE fallback ' + bandedFrames + ' of ' + during + ' banded vs screencast ' + off.banded + ' of ' + off.frames
-      + ' - too few events to claim either is better, and neither removes the band')
+    // Reported alongside the screencast's own rate for the same gesture, because
+    // the contrast is the point: the fallback's frames carry no band and the
+    // screencast's do. Not asserted arithmetically - the screencast phase can
+    // legitimately find none - but printed, so a run where the two look alike is
+    // visible rather than hidden behind a tick.
+    console.log('      COMPARE fallback ' + bandedFrames + ' of ' + during + ' banded vs screencast ' + off.banded + ' of ' + off.frames)
   }
 
   await bridge.stop()
