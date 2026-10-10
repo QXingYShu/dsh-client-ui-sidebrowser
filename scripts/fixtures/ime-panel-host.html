@@ -1,0 +1,43 @@
+<!doctype html><html><head><meta charset="utf-8"><title>panel host</title>
+<link rel="stylesheet" href="/panel.css">
+<style>html,body{margin:0;height:100%;background:#1b1b1b} #seat{position:absolute;inset:0}</style></head>
+<body><div id="seat"></div>
+<script>
+// What the panel sends is recorded here so the script can show the wire traffic
+// beside the page's own state, rather than inferring one from the other.
+window.__panelLog = []
+window.__record = function (entry) { window.__panelLog.push(entry) }
+
+// ## The live transport that never delivers a picture
+//
+// The user's deployment, reduced to the one property that matters: there is a
+// polling transport, and it yields no frame — so the panel's `socket.frame` is
+// never defined, and the <img> on screen comes from the panel's own /frame poll
+// instead. Input still goes out over /live/input and /live/composition, because
+// that is exactly the state the report describes: the page is visible and
+// reachable, and only the picture's source is not the live one.
+//
+// A 404 is what a Host with no /live frame route answers, so this is the real
+// shape of the failure rather than a simulation of one.
+var realFetch = window.fetch.bind(window)
+window.fetch = function (input, init) {
+  var url = String(typeof input === "string" ? input : (input && input.url) || "")
+  if (url.indexOf("/api/sidebrowser/live/frame") >= 0) {
+    return Promise.resolve(new Response("no live frames here", { status: 404 }))
+  }
+  return realFetch(input, init)
+}
+
+window.addEventListener("error", function (e) { window.__record({ kind: "window-error", message: String(e.message) }) })
+window.addEventListener("unhandledrejection", function (e) { window.__record({ kind: "rejection", message: String((e.reason && e.reason.message) || e.reason) }) })
+
+// The OS input method's events, as this page sees them. Nothing here can drive a
+// real IME — the candidate window belongs to Windows — so these are recorded to
+// prove the composition reached THIS page's editing host, which is the segment a
+// script is able to measure.
+document.addEventListener("compositionstart", function (e) { window.__record({ kind: "compositionstart", cls: String(e.target && e.target.className) }) }, true)
+document.addEventListener("compositionupdate", function (e) { window.__record({ kind: "compositionupdate", cls: String(e.target && e.target.className), data: e.data }) }, true)
+document.addEventListener("compositionend", function (e) { window.__record({ kind: "compositionend", cls: String(e.target && e.target.className), data: e.data }) }, true)
+</script>
+<script type="module" src="/__panel.js"></script>
+</body></html>
