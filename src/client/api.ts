@@ -275,7 +275,20 @@ export interface LiveResponseMeta {
   title: string
   /** The viewport the Host actually applied, for diagnostics. */
   viewport: string
+  /**
+   * Which path produced the frame the Host is describing.
+   *
+   * The two paths are not equivalent: a screencast presents whatever the
+   * compositor last presented, which during a scroll can be a partially
+   * rasterised surface, while a capture makes Chrome produce a frame. Reported so
+   * the diagnostics line can say which one a picture came from — a fallback that
+   * silently never engaged is otherwise indistinguishable from one that did.
+   */
+  source: LiveFrameSource
 }
+
+/** The two ways a live frame can be produced. See {@link LiveResponseMeta.source}. */
+export type LiveFrameSource = 'screencast' | 'capture'
 
 // The input event shapes live next to the transport that builds them, in
 // `panel/use-live-frame.ts`. This is a type-only import, so it is erased at
@@ -317,6 +330,10 @@ export function readLiveMeta(header: (name: string) => string | null | undefined
     url: decodeHeader(header('x-dsh-url')),
     title: decodeHeader(header('x-dsh-title')),
     viewport: decodeHeader(header('x-dsh-viewport')),
+    // Anything that is not the fallback is the screencast, including a Host that
+    // predates the header entirely: "not the new thing" is the honest default, and
+    // a reader that invented `capture` would report a fallback that never ran.
+    source: header('x-dsh-frame-source') === 'capture' ? 'capture' : 'screencast',
   }
 }
 

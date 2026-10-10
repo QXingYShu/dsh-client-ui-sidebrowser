@@ -114,6 +114,57 @@ function requireFrameData(result: { data?: unknown }): string {
   return data
 }
 
+/** Where a page is scrolled to and how big the part of it on screen is, in CSS pixels. */
+interface VisualViewport {
+  /** The scroll offset: page coordinates, which is what `clip.x` wants. */
+  pageX: number
+  pageY: number
+  clientWidth: number
+  clientHeight: number
+}
+
+/**
+ * Read a `Page.getLayoutMetrics` answer's visual viewport.
+ *
+ * The visual viewport rather than the layout viewport because it is the one that
+ * carries the SCROLL OFFSET. Measured on this Chrome, a capture clip at `0,0` on
+ * a page scrolled to 1200 is a blank picture - the region it names is outside the
+ * document - so a caller that wants "what the user is looking at" needs these
+ * numbers and not merely the size.
+ * @param metrics - whatever `Page.getLayoutMetrics` returned.
+ * @returns the viewport, or undefined when the answer did not carry one.
+ */
+function readVisualViewport(metrics: unknown): VisualViewport | undefined {
+  const visual = (metrics as { cssVisualViewport?: Record<string, unknown> } | undefined)?.cssVisualViewport
+  if (visual === undefined) return undefined
+  const pageX = visual.pageX
+  const pageY = visual.pageY
+  const clientWidth = visual.clientWidth
+  const clientHeight = visual.clientHeight
+  if (typeof clientWidth !== 'number' || typeof clientHeight !== 'number') return undefined
+  if (clientWidth <= 0 || clientHeight <= 0) return undefined
+  return {
+    pageX: typeof pageX === 'number' && Number.isFinite(pageX) ? pageX : 0,
+    pageY: typeof pageY === 'number' && Number.isFinite(pageY) ? pageY : 0,
+    clientWidth,
+    clientHeight,
+  }
+}
+
+/**
+ * Reject a clip Chrome would refuse, before spending a round trip on it.
+ * @param clip - the region a caller asked to capture.
+ * @throws {BrowserError} when the numbers are not finite, or name no area.
+ */
+function assertClip(clip: { x: number, y: number, width: number, height: number, scale: number }): void {
+  if (![clip.x, clip.y, clip.width, clip.height, clip.scale].every(value => typeof value === 'number' && Number.isFinite(value))) {
+    throw new BrowserError('capture-failed', 'the frame clip is not a set of finite numbers')
+  }
+  if (clip.width <= 0 || clip.height <= 0 || clip.scale <= 0) {
+    throw new BrowserError('capture-failed', 'the frame clip has no area')
+  }
+}
+
 /** Shortcuts the `browser_open` tool and the sidebar expose by name. */
 export const BROWSER_SHORTCUTS: Readonly<Record<string, string>> = {
   deepseek: 'https://chat.deepseek.com/',
@@ -264,6 +315,35 @@ export interface ScreencastOptions {
   maxHeight?: number
   /** Push only every Nth frame; 1 pushes every frame. */
   everyNthFrame?: number
+}
+
+/**
+ * One on-demand frame request, for {@link BrowserDriver.captureFrame}.
+ *
+ * The clip is supplied by the caller rather than measured here, and that is
+ * deliberate: the live view's whole contract is that the picture is the panel's
+ * own box, so the box has ONE owner — whoever knows what metrics are in force.
+ * Measuring it again inside this method would be a second opinion that can
+ * disagree with the one the screencast is already using.
+ */
+export interface FrameCaptureRequest {
+  /**
+   * The region to capture, in CSS pixels of the page, plus the scale the
+   * compositor applies.
+   *
+   * `x`/`y` are page coordinates, not viewport coordinates: measured, a caller
+   * that passes `0,0` while the page is scrolled to 1200 gets a blank picture,
+   * because the clip then names a region outside the document. Omit the clip
+   * entirely to capture what the page is showing — see
+   * {@link BrowserDriver.captureFrame}.
+   */
+  clip?: { x: number, y: number, width: number, height: number, scale: number }
+  /** Encoder to use; JPEG by default, because a live frame is a picture. */
+  format?: 'jpeg' | 'png'
+  /** JPEG quality, 0-100. Only sent for JPEG: PNG ignores it at best. */
+  quality?: number
+  /** Capture beyond the viewport. The live view never does; a full-page shot does. */
+  captureBeyondViewport?: boolean
 }
 
 /**
@@ -925,6 +1005,40 @@ export class BrowserDriver {
   }
 
   /**
+   * Report that a scroll gesture reached a page.
+   *
+   * The live view has one defect this exists to give the bridge a way around:
+   * while a page scrolls, a screencast presents whatever the compositor last
+   * presented, and that frame can be a partially rasterised surface. A band of
+   * the page's own background appears where content has not been drawn, and at
+   * depth the band and the real content can be visible at once. Measured on
+   * deepseek.com: 22 of 60 polled frames carried a band of at least 15%, the
+   * blank rate rose monotonically with scroll depth (0% -> 100% from the top of
+   * the document to the bottom), and an independent `Page.captureScreenshot`
+   * taken at the same instant was clean in 6 of 6 comparisons. So the bridge
+   * swaps capture paths for the duration of the gesture, and this is the signal
+   * that starts and extends it.
+   *
+   * Deliberately NOT {@link noteUserInput}'s stamp, and that is not a detail: a
+   * wheel is excluded there on purpose — it arrives continuously while the user
+   * merely looks at a page, and counting it would hold a popup window open
+   * forever. Reusing that stamp would either weaken a real rule or force two
+   * different questions to share an answer they do not share.
+   *
+   * Both entry points are covered: {@link scroll} for an explicit scroll the
+   * agent asked for, and {@link dispatchMouse} for the wheel the panel forwards.
+   * Either can leave the compositor mid-raster, so either has to raise this.
+   * @param listener - called once per scroll gesture that reached a page.
+   * @returns a disposer removing this listener; safe to call more than once.
+   */
+  onUserScroll(listener: () => void): () => void {
+    this.userScrollListeners.add(listener)
+    return () => {
+      this.userScrollListeners.delete(listener)
+    }
+  }
+
+  /**
    * Set the selected tab and tell every listener, but only on a real change.
    *
    * The single write path for the selection, so a new caller cannot forget to
@@ -1277,6 +1391,9 @@ export class BrowserDriver {
    * in the tab strip.
    */
   private readonly selectionListeners = new Set<(tabId: string | undefined) => void>()
+
+  /** Consumers of "a scroll gesture reached a page"; see {@link onUserScroll}. */
+  private readonly userScrollListeners = new Set<() => void>()
 
   /**
    * Where the cursor was last asked about, and when.
@@ -2455,6 +2572,11 @@ export class BrowserDriver {
     await this.withLiveTab(tabId, async tab => {
       const client = await this.requireClient()
       await client.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 0, y: 0, deltaX: 0, deltaY }, tab.sessionId)
+      // Raised here as well as in `dispatchMouse`: an explicit scroll the agent
+      // asked for leaves the compositor mid-raster exactly like a wheel the user
+      // turned, so a live view that only watched the panel would show the band
+      // to a user watching the model drive.
+      this.noteUserScroll()
     })
   }
 
@@ -2489,6 +2611,24 @@ export class BrowserDriver {
    */
   private noteUserInput(): void {
     this.lastUserInputAt = Date.now()
+  }
+
+  /**
+   * Tell every scroll listener that a gesture reached a page.
+   *
+   * One listener throwing must not cost the others the signal, for the same
+   * reason a selection listener's throw is contained: this runs on the input
+   * path, and by the time it runs the input has already been delivered, so a
+   * failure here is a diagnostic rather than something the caller can act on.
+   */
+  private noteUserScroll(): void {
+    for (const listener of [...this.userScrollListeners]) {
+      try {
+        listener()
+      } catch (error) {
+        console.warn('[dsh-sidebrowser] a scroll listener threw:', error)
+      }
+    }
   }
 
   /**
@@ -2536,6 +2676,11 @@ export class BrowserDriver {
       // deliberate too, but scroll-triggered popups are an ordinary ad pattern and
       // a wheel does not navigate, so it is left out for the same reason.
       if (params.type === 'mousePressed' || params.type === 'mouseReleased') this.noteUserInput()
+      // A wheel asks a different question here, which is why it is raised on its
+      // own signal rather than on the stamp above: not "did the user cause a
+      // window" (it is excluded from that on purpose) but "is the compositor
+      // about to be mid-raster", which a scroll and only a scroll causes.
+      if (params.type === 'mouseWheel') this.noteUserScroll()
       await client.send('Input.dispatchMouseEvent', {
         type: params.type,
         x: params.x,
@@ -2911,6 +3056,17 @@ async setComposition(params: CompositionParams, tabId?: string): Promise<void> {
     })
     const viewport = (metrics as { cssLayoutViewport?: { clientWidth?: number, clientHeight?: number } } | undefined)?.cssLayoutViewport
     const content = (metrics as { cssContentSize?: { width?: number, height?: number } } | undefined)?.cssContentSize
+    // Where the page is scrolled to, which the clip has to include for a
+    // viewport-sized capture to be the screen rather than the document's top.
+    //
+    // Measured on this Chrome: a clip at `0,0` on a page scrolled to 1200 returns
+    // a blank picture, because the region it names lies outside the document. The
+    // visual viewport reports the offset in page coordinates, which is exactly the
+    // frame of reference `clip` uses. A full-page capture wants the origin, so it
+    // keeps `0,0` deliberately.
+    const visual = readVisualViewport(metrics)
+    const originX = fullPage ? 0 : (visual?.pageX ?? 0)
+    const originY = fullPage ? 0 : (visual?.pageY ?? 0)
 
     // Capture through the COMPOSITOR, always.
     //
@@ -2942,12 +3098,101 @@ async setComposition(params: CompositionParams, tabId?: string): Promise<void> {
       format: 'png',
       fromSurface: true,
       captureBeyondViewport: fullPage,
-      // The compositor honours `clip`, including its scale, so downscaling and
-      // the full-page box are both expressed here rather than by resizing the
-      // page - resizing it reflows the document on every poll.
-      clip: { x: 0, y: 0, width, height, scale },
+      // The compositor honours `clip`, including its scale, so downscaling, the
+      // full-page box and the scroll origin are all expressed here rather than by
+      // resizing or scrolling the page - either of which would reflow the
+      // document on every capture.
+      clip: { x: originX, y: originY, width, height, scale },
     }, tab.sessionId)
     return requireFrameData(result)
+  }
+
+  /**
+   * Measure the clip that captures what the page is showing right now.
+   *
+   * One round trip answers both halves — where the page is scrolled to, and how
+   * much of it is on screen — because `cssVisualViewport` carries the offset
+   * alongside the size. `scale` is 1: measured, that is what makes the captured
+   * pixels the same size as the screencast's for the same viewport, and a
+   * different scale here would resize the picture the moment a gesture began.
+   * @param client - the CDP client.
+   * @param tab - the tab to measure.
+   * @returns the clip, in page coordinates.
+   * @throws {BrowserError} when the page reports no viewport to capture.
+   */
+  private async measureViewportClip(client: CdpClient, tab: BrowserTabInfo): Promise<FrameCaptureRequest['clip']> {
+    const metrics = await client.sendObject('Page.getLayoutMetrics', {}, tab.sessionId)
+    const visual = readVisualViewport(metrics)
+    if (visual === undefined) {
+      throw new BrowserError('capture-failed', 'the page reported no viewport to capture')
+    }
+    return { x: visual.pageX, y: visual.pageY, width: visual.clientWidth, height: visual.clientHeight, scale: 1 }
+  }
+
+  /**
+   * Capture one frame of an explicit region, encoded for the live view.
+   *
+   * This exists for the scroll fallback. While the user is scrolling, a
+   * screencast presents whatever the compositor last presented, and that frame
+   * can be a partially rasterised surface: a band of the page's own background
+   * where content has not been drawn yet, sometimes with two scroll positions
+   * visible at once. `Page.captureScreenshot` makes Chrome produce a frame
+   * instead of handing over the last one, which is why it is correct at the very
+   * moment the screencast is not.
+   *
+   * It differs from {@link BrowserDriver.captureScreenshot} in three ways, each
+   * for the live path's sake: it defaults to JPEG (a live frame is a picture,
+   * and the callers clamp its quality for legibility), it takes the clip rather
+   * than measuring one, and it never captures beyond the viewport.
+   *
+   * **`clip` is in page coordinates, not viewport coordinates.** Measured on a
+   * page scrolled to 1200: `clip.x/y = scrollX/scrollY` matches the screencast
+   * frame row for row (mean row difference 0.9), while `0,0` returns the viewport
+   * outside the document — a blank picture — and only renders the document's
+   * first band when `captureBeyondViewport` is also set. A caller that hard-codes
+   * `0,0` therefore looks correct on any page that happens to be at rest and
+   * silently captures nothing once it is scrolled.
+   *
+   * Omit `clip` to capture what the page is showing: this measures the visual
+   * viewport, which yields both the scroll offset and the size in one round trip.
+   * That is the shape the live view's scroll fallback wants, because it has no
+   * opinion about the page's geometry — only about the pixels it should end up
+   * with.
+   *
+   * `clip.scale` multiplies the device pixel ratio rather than replacing it:
+   * measured, a 536 CSS px viewport at `--force-device-scale-factor=1.5` produces
+   * 804 pixels at scale 1 and 1206 at scale 1.5. The live view wants 1, which is
+   * what makes its frames the same size as the screencast's, exactly (0x0
+   * difference at 804x900).
+   * @param request - the region to capture and the encoder to use.
+   * @param tabId - optional explicit tab id.
+   * @returns the base64 image data (no `data:` prefix).
+   * @throws {BrowserError} when no page is open, the clip is malformed, the page reports no viewport, or the capture returns nothing.
+   */
+  async captureFrame(request: FrameCaptureRequest = {}, tabId?: string): Promise<string> {
+    // Validated before anything else, and before any round trip: Chrome rejects a
+    // nonsense clip, and a rejected capture in the middle of a gesture would
+    // replace a partially drawn picture with no picture at all - the failure this
+    // fallback exists to prevent, arriving by another route.
+    if (request.clip !== undefined) assertClip(request.clip)
+    const format = request.format ?? 'jpeg'
+    return await this.withLiveTab(tabId, async tab => {
+      const client = await this.requireClient()
+      const clip = request.clip ?? await this.measureViewportClip(client, tab)
+      const result = await client.sendObject('Page.captureScreenshot', {        format,
+        // JPEG only. `quality` beside `format: 'png'` is at best ignored, and
+        // this class already carries one measurement of a stray encoder
+        // parameter aborting the whole command.
+        ...(format === 'jpeg' && typeof request.quality === 'number' ? { quality: request.quality } : {}),
+        // Through the compositor, always - the same measured requirement as the
+        // other `Page.captureScreenshot` call site: the renderer path excludes
+        // GPU-composited layers and every SPA arrives blank.
+        fromSurface: true,
+        captureBeyondViewport: request.captureBeyondViewport === true,
+        clip,
+      }, tab.sessionId)
+      return requireFrameData(result)
+    })
   }
 
   /**

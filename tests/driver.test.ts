@@ -679,3 +679,277 @@ describe('the front tab is re-asserted, not only changed', () => {
     expect(calls.filter(call => call.method === 'Target.activateTarget').length).toBe(2)
   })
 })
+
+describe('capturing one frame of an explicit region', () => {
+  /**
+   * What a page scrolled 1200px down answers.
+   *
+   * The offsets are the point: `cssVisualViewport.pageX/pageY` are the scroll
+   * position in page coordinates, which is the frame of reference `clip` uses.
+   */
+  const SCROLLED_METRICS = {
+    cssLayoutViewport: { clientWidth: 536, clientHeight: 757 },
+    cssVisualViewport: { pageX: 0, pageY: 1200, clientWidth: 536, clientHeight: 757 },
+    cssContentSize: { width: 536, height: 3200 },
+  }
+
+  /**
+   * Build a driver with a tab and a client that answers only the capture.
+   *
+   * `captureFrame` resolves a tab and a client before it builds the command, so
+   * both have to be present for a parameter assertion to mean anything. Every
+   * other CDP method raises rather than returning a plausible value, so a case
+   * cannot quietly depend on protocol behaviour it never meant to exercise.
+   * @param data - the base64 payload the fake capture answers with.
+   * @param metrics - the answer `Page.getLayoutMetrics` gives, for a case that
+   *   asks the driver to measure the viewport instead of naming a clip.
+   * @returns the driver and the spies the assertions read.
+   */
+  function attachedDriver(data = 'BASE64-JPEG', metrics: Record<string, unknown> = SCROLLED_METRICS): {
+    driver: Driver
+    sendObject: ReturnType<typeof vi.fn>
+  } {
+    const driver = makeDriver()
+    seedTab(driver)
+    const answers: Record<string, Record<string, unknown>> = {
+      'Page.captureScreenshot': { data },
+      'Page.getLayoutMetrics': metrics,
+    }
+    const sendObject = vi.fn(async (method: string) => {
+      const answer = answers[method]
+      if (answer === undefined) throw new Error(`the test reached ${method}, which this case does not need`)
+      return answer
+    })
+    const internals = driver as unknown as { client: unknown }
+    internals.client = {
+      isOpen: true,
+      send: vi.fn(async (method: string) => {
+        throw new Error(`the test reached ${method}, which this case does not need`)
+      }),
+      sendObject,
+      on: vi.fn(() => () => undefined),
+      dispose: vi.fn(() => undefined),
+    }
+    return { driver, sendObject }
+  }
+
+  /** The parameters of the one capture a case produced. */
+  function captureParams(sendObject: ReturnType<typeof vi.fn>): Record<string, unknown> {
+    const call = sendObject.mock.calls.find(entry => entry[0] === 'Page.captureScreenshot')
+    expect(call).toBeDefined()
+    return call?.[1] as Record<string, unknown>
+  }
+
+  it('sends the caller clip verbatim, in page coordinates', async () => {
+    // The clip is the whole contract of this method: the live view's picture has
+    // to be the panel's box, and the caller is the only party that knows which
+    // metrics are in force. A scrolled page is drawn at visualViewport.pageX/Y,
+    // so silently rewriting x/y to zero would capture the document's top and
+    // look correct on any page that happened to be at rest.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureFrame({ clip: { x: 0, y: 1200, width: 536, height: 757, scale: 1.5 } })
+    expect(captureParams(sendObject).clip).toEqual({ x: 0, y: 1200, width: 536, height: 757, scale: 1.5 })
+  })
+
+  it('defaults to JPEG and carries the requested quality', async () => {
+    // A live frame is a picture, not a document, and the caller clamps quality
+    // for legibility; the default has to be the encoder the live path wants so a
+    // caller that forgets cannot quietly ship PNG-sized frames per gesture.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 }, quality: 85 })
+    const params = captureParams(sendObject)
+    expect(params.format).toBe('jpeg')
+    expect(params.quality).toBe(85)
+  })
+
+  it('omits quality when the caller asks for PNG', async () => {
+    // `quality` beside `format: 'png'` is at best ignored, and this codebase
+    // already carries one measurement of a stray encoder parameter aborting the
+    // whole command instead of being dropped.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 }, format: 'png', quality: 85 })
+    const params = captureParams(sendObject)
+    expect(params.format).toBe('png')
+    expect('quality' in params).toBe(false)
+  })
+
+  it('always captures through the compositor', async () => {
+    // Measured on a real SPA: the renderer path excludes GPU-composited layers
+    // and returns a blank image. `fromSurface` is what makes the picture the
+    // page, so it is pinned here rather than left to a caller's good intentions.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 } })
+    expect(captureParams(sendObject).fromSurface).toBe(true)
+  })
+
+  it('never captures beyond the viewport unless asked', async () => {
+    // The live view shows one screen; a full-page capture would be a different
+    // picture at a different aspect ratio, and the default has to be the cheap,
+    // correct one.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 } })
+    expect(captureParams(sendObject).captureBeyondViewport).toBe(false)
+  })
+
+  it('returns the base64 payload without re-wrapping it', async () => {
+    // The frame travels to the panel and is written into the long-poll packet
+    // as base64, so a `data:` prefix added here would be base64 inside base64
+    // and the panel would decode a picture that is not a picture.
+    const { driver } = attachedDriver('ABC123')
+    await expect(driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 } })).resolves.toBe('ABC123')
+  })
+
+  it('refuses a clip that is not a set of finite numbers', async () => {
+    // Chrome rejects a nonsense clip, and a rejected capture mid-gesture would
+    // replace a partially drawn picture with no picture at all - so the refusal
+    // has to happen here, before the CDP command, and with a code the routes
+    // already translate.
+    const { driver, sendObject } = attachedDriver()
+    await expectBrowserError(
+      () => driver.captureFrame({ clip: { x: 0, y: Number.NaN, width: 10, height: 10, scale: 1 } }),
+      'capture-failed',
+    )
+    expect(sendObject).not.toHaveBeenCalled()
+  })
+
+  it('refuses a clip with no area', async () => {
+    // A zero or negative extent is a legal number and an illegal region; letting
+    // it through would spend a round trip to learn what the caller already knew.
+    const { driver, sendObject } = attachedDriver()
+    await expectBrowserError(
+      () => driver.captureFrame({ clip: { x: 0, y: 0, width: 0, height: 10, scale: 1 } }),
+      'capture-failed',
+    )
+    await expectBrowserError(
+      () => driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 0 } }),
+      'capture-failed',
+    )
+    expect(sendObject).not.toHaveBeenCalled()
+  })
+
+  it('measures the viewport when the caller names no clip', async () => {
+    // This is the shape the live view's scroll fallback uses: it knows the pixels
+    // it wants but not where the page is scrolled to, and one `Page.getLayoutMetrics`
+    // answers both. The origin is the whole point of measuring.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureFrame({})
+    expect(sendObject.mock.calls.map(call => call[0])).toEqual(['Page.getLayoutMetrics', 'Page.captureScreenshot'])
+    expect(captureParams(sendObject).clip).toEqual({ x: 0, y: 1200, width: 536, height: 757, scale: 1 })
+  })
+
+  it('captures the viewport the page is scrolled to, not the top of the document', async () => {
+    // A shipped defect this shares a fix with: a viewport-sized clip at `0,0` on a
+    // scrolled page is a blank picture, because the region it names lies outside
+    // the document. Measured on this Chrome at scrollY 1200.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureScreenshot()
+    expect(captureParams(sendObject).clip).toEqual({ x: 0, y: 1200, width: 536, height: 757, scale: 1 })
+  })
+
+  it('keeps the document origin for a full-page capture', async () => {
+    // The other half of the same rule: a full-page shot is of the document, so it
+    // starts at the document's origin rather than at wherever the user scrolled to.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureScreenshot(true)
+    expect(captureParams(sendObject).clip).toEqual({ x: 0, y: 0, width: 536, height: 3200, scale: 1 })
+  })
+
+  it('reports a page that describes no viewport rather than capturing blind', async () => {
+    // With no viewport there is no region to name. Guessing one would capture
+    // something the caller never asked for and present it as the page.
+    const { driver, sendObject } = attachedDriver('BASE64-JPEG', { cssLayoutViewport: { clientWidth: 536, clientHeight: 757 } })
+    await expectBrowserError(() => driver.captureFrame({}), 'capture-failed')
+    expect(sendObject.mock.calls.map(call => call[0])).toEqual(['Page.getLayoutMetrics'])
+  })
+})
+
+describe('the scroll signal a live view waits on', () => {
+  /**
+   * Build a driver with a tab and a client that answers only the input dispatch.
+   *
+   * `dispatchMouse` and `scroll` both resolve a tab and a client first, so both
+   * have to be present before a listener assertion means anything. Anything else
+   * the driver reaches for raises, which is safe here because the only such call
+   * on this path is the cursor query, and that one swallows its own failures by
+   * design.
+   */
+  function attachedDriver(): Driver {
+    const driver = makeDriver()
+    seedTab(driver)
+    const internals = driver as unknown as { client: unknown }
+    internals.client = {
+      isOpen: true,
+      send: vi.fn(async (method: string) => {
+        if (method !== 'Input.dispatchMouseEvent') {
+          throw new Error(`the test reached ${method}, which this case does not need`)
+        }
+        return {}
+      }),
+      sendObject: vi.fn(async (method: string) => {
+        throw new Error(`the test reached ${method}, which this case does not need`)
+      }),
+      on: vi.fn(() => () => undefined),
+      dispose: vi.fn(() => undefined),
+    }
+    return driver
+  }
+
+  it('reports a wheel the panel forwarded', async () => {
+    // The panel's wheel is the gesture the whole fallback exists for: it is the
+    // one the user makes, and the one that leaves the compositor mid-raster.
+    const driver = attachedDriver()
+    const seen = vi.fn()
+    driver.onUserScroll(seen)
+    await driver.dispatchMouse({ type: 'mouseWheel', x: 10, y: 20, deltaY: 120 })
+    expect(seen).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays silent for a pointer move, a press and a release', async () => {
+    // Not a detail: pointer moves arrive many times a second while the user only
+    // hovers, and a press is a different question entirely. Reporting either
+    // would put the live view into its scroll fallback during ordinary use.
+    const driver = attachedDriver()
+    const seen = vi.fn()
+    driver.onUserScroll(seen)
+    await driver.dispatchMouse({ type: 'mouseMoved', x: 10, y: 20 })
+    await driver.dispatchMouse({ type: 'mousePressed', x: 10, y: 20, button: 'left', clickCount: 1 })
+    await driver.dispatchMouse({ type: 'mouseReleased', x: 10, y: 20, button: 'left', clickCount: 1 })
+    expect(seen).not.toHaveBeenCalled()
+  })
+
+  it('reports a scroll the agent asked for', async () => {
+    // An explicit scroll leaves the compositor exactly as mid-raster as a wheel
+    // does, and the user watching the model drive would see the same band. A
+    // signal wired only to the panel's input path would miss this half.
+    const driver = attachedDriver()
+    const seen = vi.fn()
+    driver.onUserScroll(seen)
+    await driver.scroll(400)
+    expect(seen).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops reporting once the listener is disposed, and disposing twice is safe', async () => {
+    // The bridge subscribes for as long as it runs and a stopped source must not
+    // keep capturing, so the disposer has to be real - and idempotent, because a
+    // caller that tears down on an error path may already have unsubscribed.
+    const driver = attachedDriver()
+    const seen = vi.fn()
+    const dispose = driver.onUserScroll(seen)
+    dispose()
+    dispose()
+    await driver.scroll(400)
+    expect(seen).not.toHaveBeenCalled()
+  })
+
+  it('keeps the other listeners when one throws', async () => {
+    // This runs on the input path, where the input has already been delivered.
+    // One broken subscriber must not cost the others the signal, or a failing
+    // consumer would silently disable the fallback for everyone.
+    const driver = attachedDriver()
+    const second = vi.fn()
+    driver.onUserScroll(() => { throw new Error('this listener is broken') })
+    driver.onUserScroll(second)
+    await driver.scroll(400)
+    expect(second).toHaveBeenCalledTimes(1)
+  })
+})

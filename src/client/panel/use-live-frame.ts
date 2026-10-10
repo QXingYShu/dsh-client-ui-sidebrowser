@@ -79,6 +79,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   HostBrowserFrame,
   LiveFrameResponse,
+  LiveFrameSource,
   SideBrowserApi,
   SideBrowserResult,
 } from '../api.ts'
@@ -524,6 +525,15 @@ export interface LivePageMeta {
    * different means, so the field is what makes them comparable.
    */
   viewport: string
+  /**
+   * Which path produced the frames now arriving.
+   *
+   * Carried for the same reason {@link LivePageMeta.viewport} is: the two
+   * transports learn it by different means - the poll transport reads it from a
+   * response header, the socket from a message of its own - and without it a
+   * fallback that silently never engaged looks exactly like one that did.
+   */
+  source: LiveFrameSource
 }
 
 /** What the panel renders and sends through. */
@@ -1300,7 +1310,7 @@ export class LivePollLoop {
     // so the watermark is a mirror of the Host's own numbering and never a
     // number this module reasoned its way to.
     this.report({
-      meta: { url: meta.url, title: meta.title, phase: '', viewport: meta.viewport },
+      meta: { url: meta.url, title: meta.title, phase: '', viewport: meta.viewport, source: meta.source },
     })
     if (outcome.value.kind === 'frame' && fresh) this.accept(outcome.value.data, outcome.value)
     // An announcement is not a stream: its answer carries the viewport, and the
@@ -1350,7 +1360,20 @@ export function useLiveSocket(
   // for the page to redraw on its own.
   const shownFrameRef = useRef<LiveSocketFrame | undefined>(undefined)
   shownFrameRef.current = frame
-  const [meta, setMeta] = useState<LivePageMeta | undefined>(undefined)
+  // The page identity WITHOUT the frame source, which is tracked separately
+  // below and merged back in at the return: the two update on different clocks,
+  // and a setter that had to name the source would be naming it from a stale
+  // closure every time the page changed.
+  const [meta, setMeta] = useState<Omit<LivePageMeta, 'source'> | undefined>(undefined)
+  /**
+   * Which path the Host says the frames now arriving came from.
+   *
+   * Its own state rather than a field on `meta` because the two update on
+   * different clocks: `meta` is the page's identity and changes on a tab switch,
+   * while this changes on a scroll gesture. Merged at the return so a reader sees
+   * one object either way.
+   */
+  const [socketSource, setSocketSource] = useState<LiveFrameSource>('screencast')
   const [error, setError] = useState<string | undefined>(undefined)
   /**
    * Set when the socket has spent its retries and the panel has handed over to
@@ -1629,6 +1652,12 @@ export function useLiveSocket(
         reapplyGeometry()
         return
       }
+      if (record.t === 'frame-source') {
+        // Announced by the Host when the path changes and once on attach, so the
+        // value describes the pictures being sent rather than any one of them.
+        setSocketSource(record.source === 'capture' ? 'capture' : 'screencast')
+        return
+      }
       if (record.t === 'meta') {
         // The tab this metadata names, which is also the tab the frames belong to.
         //
@@ -1850,5 +1879,16 @@ export function useLiveSocket(
     }
   }, [api, socketUrl, active])
 
-  return { transport: socketUrl === undefined ? 'poll' : 'ws', state, connected, cursor, frame, meta, error, timeline, send, nudge }
+  return {
+    transport: socketUrl === undefined ? 'poll' : 'ws',
+    state,
+    connected,
+    cursor,
+    frame,
+    meta: meta === undefined ? undefined : { ...meta, source: socketSource },
+    error,
+    timeline,
+    send,
+    nudge,
+  }
 }

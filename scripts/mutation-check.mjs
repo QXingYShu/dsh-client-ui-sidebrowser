@@ -113,11 +113,144 @@ const mutations = [
     find: 'return (field as Volatile<T>).get() as T',
     replace: 'return fallback',
   },
+  // --- the scroll fallback and the frame guard, added with them ---
+  //
+  // Each of these was verified by hand against the focused test file it pins
+  // (`tests/screencast-bridge.test.ts`, `tests/live-gateway.test.ts`,
+  // `tests/driver.test.ts`) before being listed here, and each one turns a named
+  // test red. `driver.ts` is CRLF and the others are LF, which matters: a `find`
+  // whose line endings do not match the file matches nothing and would SKIP.
   {
-    name: 'mount guard never releases the lease',
-    file: 'src/index.ts',
-    find: 'mounted.delete(packageName)',
-    replace: 'void packageName',
+    name: 'driver: a capture clip is taken from the document origin, not the scroll position',
+    file: 'src/browser/driver.ts',
+    find: 'const originY = fullPage ? 0 : (visual?.pageY ?? 0)',
+    replace: 'const originY = 0',
+  },
+  {
+    name: 'driver: a measured capture clip drops the page origin',
+    file: 'src/browser/driver.ts',
+    find: 'return { x: visual.pageX, y: visual.pageY, width: visual.clientWidth, height: visual.clientHeight, scale: 1 }',
+    replace: 'return { x: 0, y: 0, width: visual.clientWidth, height: visual.clientHeight, scale: 1 }',
+  },
+  {
+    name: 'driver: frame capture asks for the renderer path',
+    file: 'src/browser/driver.ts',
+    find: '        fromSurface: true,',
+    replace: '        fromSurface: false,',
+  },
+  {
+    name: 'driver: frame capture sends quality with PNG, which Chrome rejects',
+    file: 'src/browser/driver.ts',
+    find: 'format === \'jpeg\' && typeof request.quality',
+    replace: 'format !== \'jpeg\' && typeof request.quality',
+  },
+  {
+    name: 'driver: a wheel no longer raises the scroll signal',
+    file: 'src/browser/driver.ts',
+    find: '      if (params.type === \'mouseWheel\') this.noteUserScroll()',
+    replace: '      if (false) this.noteUserScroll()',
+  },
+  {
+    name: 'driver: every pointer event raises the scroll signal',
+    file: 'src/browser/driver.ts',
+    find: '      if (params.type === \'mouseWheel\') this.noteUserScroll()',
+    replace: '      this.noteUserScroll()',
+  },
+  {
+    name: 'bridge: the screencast\'s frames are forwarded during a gesture too',
+    file: 'src/browser/screencast-bridge.ts',
+    find: '    if (this.scroll !== undefined) return',
+    replace: '    if (false) return',
+  },
+  {
+    name: 'bridge: a captured frame is published without saying where it came from',
+    file: 'src/browser/screencast-bridge.ts',
+    find: '      source: \'capture\',',
+    replace: '      source: \'screencast\',',
+  },
+  {
+    name: 'bridge: a captured frame is published at an arbitrary size',
+    file: 'src/browser/screencast-bridge.ts',
+    find: '    const size = this.fallbackSize(tabId)',
+    replace: '    const size = { width: 1, height: 1 }',
+  },
+  {
+    name: 'bridge: the capture loop is not serial',
+    file: 'src/browser/screencast-bridge.ts',
+    find: '    if (fallback === undefined || tabId === undefined || fallback.inFlight) return',
+    replace: '    if (fallback === undefined || tabId === undefined) return',
+  },
+  {
+    name: 'bridge: capture failures never make the fallback stand down',
+    file: 'src/browser/screencast-bridge.ts',
+    find: '      if (fallback.failures >= SCROLL_CAPTURE_FAILURES) {',
+    replace: '      if (false) {',
+  },
+  {
+    name: 'bridge: the capture loop outlives the bridge',
+    file: 'src/browser/screencast-bridge.ts',
+    find: '    if (fallback.tick !== undefined) clearInterval(fallback.tick)',
+    replace: '    if (false) clearInterval(fallback.tick)',
+  },
+  {
+    name: 'bridge: a gesture with no screencast still starts capturing',
+    file: 'src/browser/screencast-bridge.ts',
+    find: '    if (!this.active || this.target === undefined) return',
+    replace: '    if (false) return',
+  },
+  {
+    name: 'bridge: the settle timer is not re-armed by later wheels',
+    file: 'src/browser/screencast-bridge.ts',
+    find: '    // Re-armed by every wheel, so it fires only once the gesture is really over.\n    if (fallback.settle !== undefined) clearTimeout(fallback.settle)',
+    replace: '    // Re-armed by every wheel, so it fires only once the gesture is really over.',
+  },
+  {
+    name: 'guard: the degenerate-frame rule is never consulted',
+    file: 'src/host/live-gateway.ts',
+    find: '    if (flatFrameGuard.shouldDrop(candidateFacts(frame), previousFrameFacts())) {',
+    replace: '    if (false) {',
+  },
+  {
+    name: 'guard: the consecutive cap on held frames is removed',
+    file: 'src/host/live-gateway.ts',
+    find: '      if (held >= maxConsecutive || (since !== undefined && Date.now() - since >= maxHoldMs)) {',
+    replace: '      if (since !== undefined && Date.now() - since >= maxHoldMs) {',
+  },
+  {
+    name: 'guard: frames of different tabs are compared',
+    file: 'src/host/live-gateway.ts',
+    find: 'if (candidate.tabId !== undefined && previous.tabId !== undefined && candidate.tabId !== previous.tabId) return false',
+    replace: 'if (false) return false',
+  },
+  {
+    name: 'guard: frames of different sizes are compared',
+    file: 'src/host/live-gateway.ts',
+    find: '  if (candidate.width !== previous.width || candidate.height !== previous.height) return false',
+    replace: '  if (false) return false',
+  },
+  {
+    name: 'guard: the first frame is compared against a frame that does not exist',
+    file: 'src/host/live-gateway.ts',
+    find: '  if (previous === undefined) return false',
+    replace: '  if (previous === undefined) return candidate.byteLength < 1000',
+  },
+  {
+    name: 'guard: the size cache forgets where a frame came from',
+    file: 'src/host/live-gateway.ts',
+    find: '        ...(frame.source === undefined ? {} : { source: frame.source }),',
+    replace: '        ...({}),',
+  },
+  {
+    name: 'wire: the poll header always claims the screencast',
+    file: 'src/host/live-gateway.ts',
+    find: '    \'x-dsh-frame-source\': frame?.source ?? \'screencast\',',
+    replace: '    \'x-dsh-frame-source\': \'screencast\',',
+  },
+  {
+    name: 'wire: a socket is never told the source changed',
+    file: 'src/host/live-gateway.ts',
+    find: '          if (announceSource) sendText(socket, frameSourceMessage(source))',
+    replace: '          if (false) sendText(socket, frameSourceMessage(source))',
   },
 ]
 

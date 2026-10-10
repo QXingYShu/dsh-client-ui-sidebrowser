@@ -26,10 +26,13 @@ import { WebSocket, WebSocketServer } from 'ws'
 import type { WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import {
   clampMetrics,
+  createFlatFrameGuard,
   createLiveGateway,
   decodeFramePacket,
+  DEGENERATE_BPP_THRESHOLD,
   dispatchInputEvent,
   encodeFramePacket,
+  isDegenerateFrame,
   LIVE_FRAME_PATH,
   LIVE_INPUT_PATH,
   LIVE_SOCKET_PATH,
@@ -37,6 +40,8 @@ import {
   parseClientMessage,
   parseInputEvent,
   setLiveScreencastSource,
+  type FlatFrameGuard,
+  type FrameFacts,
   type LiveGateway,
   type LiveGatewayOptions,
   type LiveInputDriver,
@@ -964,6 +969,74 @@ describe('fetch transport: long poll', () => {
     expect(response.headers.get('x-dsh-frame-id')).toBe('1')
   })
 
+  it('names the path that produced the frame it is serving', async () => {
+    // The payloads are full-sized on purpose: a tiny one is dropped by the
+    // degenerate-frame guard, which is correct and would make this test measure
+    // the guard instead of the header.
+    // A frame from the scroll fallback and one from the screencast are not
+    // equivalent pictures, and a client cannot tell them apart from the bytes.
+    // Without this header, a fallback that silently never engaged looks exactly
+    // like one that did everything right.
+    const driver = makeDriverFake()
+    const source = makeSourceFake()
+    const gateway = makeGateway(driver.driver)
+    gateway.attach(source.source)
+    const host = await makeHttpHost(gateway)
+
+    const first = call(host.origin, `${LIVE_FRAME_PATH}?since=0&wait=2000`)
+    await viewerCountIs(gateway, 1)
+    source.emit({ data: healthyData(), ...FRAME_BOX, tabId: 'tab-1' })
+    expect((await first).headers.get('x-dsh-frame-source')).toBe('screencast')
+
+    const second = call(host.origin, `${LIVE_FRAME_PATH}?since=1&wait=2000`)
+    source.emit({ data: healthyData(), ...FRAME_BOX, tabId: 'tab-1', source: 'capture' })
+    expect((await second).headers.get('x-dsh-frame-source')).toBe('capture')
+  })
+
+  it('names it on a 204 too, because that answer describes the frame the client holds', async () => {
+    // A 204 is not "no picture": it is "the picture you have is still current".
+    // Reporting the source only on a 200 would make the diagnostics line flicker
+    // back to a default every time the page held still.
+    const driver = makeDriverFake()
+    const source = makeSourceFake()
+    const gateway = makeGateway(driver.driver)
+    gateway.attach(source.source)
+    const host = await makeHttpHost(gateway)
+
+    const first = call(host.origin, `${LIVE_FRAME_PATH}?since=0&wait=2000`)
+    await viewerCountIs(gateway, 1)
+    source.emit({ data: healthyData(), ...FRAME_BOX, tabId: 'tab-1', source: 'capture' })
+    expect((await first).headers.get('x-dsh-frame-source')).toBe('capture')
+
+    const idle = await call(host.origin, `${LIVE_FRAME_PATH}?since=1&wait=120`)
+    expect(idle.status).toBe(204)
+    expect(idle.headers.get('x-dsh-frame-source')).toBe('capture')
+  })
+
+  it('tells a socket which path its frames came from, on attach and on a change', async () => {
+    // A socket has no headers, so the same fact travels as a message: once when
+    // a viewer attaches — it has nothing to compare against — and again whenever
+    // the path changes, which is a gesture rather than a repaint.
+    const driver = makeDriverFake()
+    const source = makeSourceFake()
+    const gateway = makeGateway(driver.driver)
+    gateway.attach(source.source)
+    const host = await makeHost(gateway)
+    const probe = await connect(`${host.origin}${LIVE_SOCKET_PATH}`)
+    await viewerCountIs(gateway, 1)
+
+    const attached = await probe.waitText(message => message.t === 'frame-source', 'the source on attach')
+    expect(attached.source).toBe('screencast')
+
+    source.emit({ data: healthyData(), ...FRAME_BOX, tabId: 'tab-1', source: 'capture' })
+    const changed = await probe.waitText(
+      message => message.t === 'frame-source' && message.source === 'capture',
+      'the change to capture',
+    )
+    expect(changed.source).toBe('capture')
+    await probe.waitFor(() => probe.binaries.length === 1, 'the captured frame itself')
+  })
+
   it('answers 204 with no body once the wait budget runs out', async () => {
     // An idle page costs one parked request rather than a poll per frame. 204
     // rather than 200-with-an-empty-body: a poll that succeeded must be
@@ -1588,5 +1661,196 @@ describe('screencast source hook', () => {
     await viewerCountIs(gateway, 1)
     await probe.waitFor(() => source.start.mock.calls.length === 1, 'the attached source to start')
     setLiveScreencastSource(undefined)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Degenerate frames
+// ---------------------------------------------------------------------------
+
+/** A frame's geometry the tests share, so a comparison is never refused for size. */
+const FRAME_BOX = { width: 1280, height: 720 }
+
+/** Lasting a while, before asserting that nothing arrived. */
+const settle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, POLL_INTERVAL_MS * 2) })
+
+/** A payload with the detail a real page's frame carries. */
+const healthyData = (): string => Buffer.alloc(120_000, 0x41).toString('base64')
+
+/** A payload of the size a band of background compresses to. */
+const degenerateData = (): string => Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0x2a]).toString('base64')
+
+/** The facts of a frame at {@link FRAME_BOX} carrying `data`. */
+function factsFor(data: string, overrides: Partial<FrameFacts> = {}): FrameFacts {
+  return { ...FRAME_BOX, byteLength: Buffer.byteLength(data, 'base64'), tabId: 'tab-1', ...overrides }
+}
+
+describe('the rule for a frame that is not a picture of a page', () => {
+  const healthy = factsFor(healthyData())
+
+  it('never calls the first frame degenerate, because nothing is being held', () => {
+    // Holding it would mean showing nothing at all, which is strictly worse than
+    // showing a poor frame - and the first frame of a session is often
+    // `about:blank`, which is exactly what this looks like.
+    expect(isDegenerateFrame(factsFor(degenerateData()), undefined)).toBe(false)
+  })
+
+  it('never compares frames of different tabs', () => {
+    // A frame only means something against a frame of the same page. Measuring a
+    // newly selected tab against the old tab's picture is how a tab switch would
+    // show the previous page for a second.
+    expect(isDegenerateFrame(factsFor(degenerateData(), { tabId: 'tab-2' }), healthy)).toBe(false)
+  })
+
+  it('never compares frames of different sizes', () => {
+    // A resized panel legitimately produces a differently shaped frame with a
+    // very different byte count; the ratio moves with the area.
+    expect(isDegenerateFrame(factsFor(degenerateData(), { width: 640 }), healthy)).toBe(false)
+  })
+
+  it('accepts a frame carrying the detail a whole page has', () => {
+    expect(isDegenerateFrame(healthy, healthy)).toBe(false)
+  })
+
+  it('rejects a frame at the ratios actually measured for the bug', () => {
+    // The two populations are far apart on this machine: 2000-6484 bytes for a
+    // band of background at 804x1136, and 120000-197000 for the real page.
+    expect(isDegenerateFrame(factsFor(degenerateData(), { byteLength: 6_484 }), healthy)).toBe(true)
+    expect(isDegenerateFrame(factsFor(degenerateData(), { byteLength: 2_000 }), healthy)).toBe(true)
+  })
+
+  it('puts the threshold between the two populations rather than on either', () => {
+    // Around the threshold, not on it: 0.02 has no exact binary representation,
+    // so a test that sits exactly on the constant would be asserting a rounding
+    // artefact instead of the rule.
+    const area = FRAME_BOX.width * FRAME_BOX.height
+    const justOver = { ...healthy, byteLength: Math.ceil(area * DEGENERATE_BPP_THRESHOLD) + 1 }
+    const justUnder = { ...healthy, byteLength: Math.floor(area * DEGENERATE_BPP_THRESHOLD) - 1 }
+    expect(isDegenerateFrame(justOver, healthy)).toBe(false)
+    expect(isDegenerateFrame(justUnder, healthy)).toBe(true)
+  })
+
+  it('refuses to answer when the geometry cannot support a ratio', () => {
+    // A zero or absent dimension is a measurement that did not happen. Answering
+    // "degenerate" on one would hold frames for a reason that is not real.
+    expect(isDegenerateFrame({ ...healthy, byteLength: 4, width: 0 }, { ...healthy, width: 0 })).toBe(false)
+    expect(isDegenerateFrame({ ...healthy, byteLength: 4, height: Number.NaN }, { ...healthy, height: Number.NaN })).toBe(false)
+  })
+})
+
+describe('the hold is bounded', () => {
+  it('holds at most maxConsecutive frames and then shows one', () => {
+    // Without the cap a page that is genuinely a blank surface would never be
+    // shown and the panel would sit on whatever it saw last.
+    const guard = createFlatFrameGuard({ maxConsecutive: 3 })
+    const healthy = factsFor(healthyData())
+    const degenerate = factsFor(degenerateData())
+    expect([1, 2, 3].map(() => guard.shouldDrop(degenerate, healthy))).toEqual([true, true, true])
+    // The fourth is shown, and the streak starts over rather than staying spent.
+    expect(guard.shouldDrop(degenerate, healthy)).toBe(false)
+    expect(guard.shouldDrop(degenerate, healthy)).toBe(true)
+  })
+
+  it('lets a good frame end the streak', () => {
+    // Otherwise a slow trickle of bad frames spread over a minute would hold at
+    // the cap and stop holding at all.
+    const guard = createFlatFrameGuard({ maxConsecutive: 3 })
+    const healthy = factsFor(healthyData())
+    const degenerate = factsFor(degenerateData())
+    expect(guard.shouldDrop(degenerate, healthy)).toBe(true)
+    expect(guard.shouldDrop(healthy, healthy)).toBe(false)
+    expect(guard.shouldDrop(degenerate, healthy)).toBe(true)
+  })
+
+  it('lets a frame through once the hold has lasted too long', async () => {
+    // The count is not enough on its own: a page that scrolls slowly produces bad
+    // frames minutes apart, and the client must not be held back that long.
+    const guard = createFlatFrameGuard({ maxConsecutive: 100, maxHoldMs: 5 })
+    const healthy = factsFor(healthyData())
+    const degenerate = factsFor(degenerateData())
+    expect(guard.shouldDrop(degenerate, healthy)).toBe(true)
+    await settle()
+    expect(guard.shouldDrop(degenerate, healthy)).toBe(false)
+    expect(guard.shouldDrop(degenerate, healthy)).toBe(true)
+  })
+
+  it('forgets the streak when told to', () => {
+    // What a stopped source and a changed tab both need: a streak from the page
+    // the client has left must not suppress the first real frames of the next.
+    const guard: FlatFrameGuard = createFlatFrameGuard({ maxConsecutive: 3 })
+    const healthy = factsFor(healthyData())
+    const degenerate = factsFor(degenerateData())
+    expect(guard.shouldDrop(degenerate, healthy)).toBe(true)
+    guard.reset()
+    expect([1, 2, 3].map(() => guard.shouldDrop(degenerate, healthy))).toEqual([true, true, true])
+  })
+})
+
+describe('a held frame never reaches a client', () => {
+  it('leaves a parked poll holding the id it already had', async () => {
+    // Holding a frame is the ABSENCE of a broadcast: the id must not advance, or
+    // a polling panel would conclude something changed and that it had missed it.
+    const driver = makeDriverFake()
+    const source = makeSourceFake()
+    const gateway = makeGateway(driver.driver)
+    gateway.attach(source.source)
+    const host = await makeHttpHost(gateway)
+
+    const first = call(host.origin, `${LIVE_FRAME_PATH}?since=0&wait=2000`)
+    await viewerCountIs(gateway, 1)
+    source.emit({ data: healthyData(), ...FRAME_BOX, tabId: 'tab-1' })
+    const served = await first
+    expect(served.status).toBe(200)
+    expect(served.headers.get('x-dsh-frame-id')).toBe('1')
+
+    const held = call(host.origin, `${LIVE_FRAME_PATH}?since=1&wait=120`)
+    source.emit({ data: degenerateData(), ...FRAME_BOX, tabId: 'tab-1' })
+    const timedOut = await held
+    expect(timedOut.status).toBe(204)
+    expect(timedOut.headers.get('x-dsh-frame-id')).toBe('1')
+
+    // And the page is not stuck behind it: the next real frame is served.
+    const next = call(host.origin, `${LIVE_FRAME_PATH}?since=1&wait=2000`)
+    source.emit({ data: healthyData(), ...FRAME_BOX, tabId: 'tab-1' })
+    const after = await next
+    expect(after.status).toBe(200)
+    expect(after.headers.get('x-dsh-frame-id')).toBe('2')
+  })
+
+  it('sends nothing to a socket, then releases the held frame at the cap', async () => {
+    const driver = makeDriverFake()
+    const source = makeSourceFake()
+    const gateway = makeGateway(driver.driver)
+    gateway.attach(source.source)
+    const host = await makeHost(gateway)
+    const probe = await connect(`${host.origin}${LIVE_SOCKET_PATH}`)
+    await viewerCountIs(gateway, 1)
+
+    source.emit({ data: healthyData(), ...FRAME_BOX, tabId: 'tab-1' })
+    await probe.waitFor(() => probe.binaries.length === 1, 'the real frame to arrive')
+
+    for (let i = 0; i < 3; i += 1) source.emit({ data: degenerateData(), ...FRAME_BOX, tabId: 'tab-1' })
+    await settle()
+    // Holding is the absence of a send, so the panel is still showing the last
+    // good picture rather than a band of background painted over it.
+    expect(probe.binaries).toHaveLength(1)
+
+    source.emit({ data: degenerateData(), ...FRAME_BOX, tabId: 'tab-1' })
+    await probe.waitFor(() => probe.binaries.length === 2, 'the held frame to be released by the cap')
+  })
+
+  it('broadcasts the first frame of a session even when it looks degenerate', async () => {
+    // A panel that is shown nothing is worse than a panel shown an empty page:
+    // the user cannot tell "the page is blank" from "the plugin is broken".
+    const driver = makeDriverFake()
+    const source = makeSourceFake()
+    const gateway = makeGateway(driver.driver)
+    gateway.attach(source.source)
+    const host = await makeHost(gateway)
+    const probe = await connect(`${host.origin}${LIVE_SOCKET_PATH}`)
+    await viewerCountIs(gateway, 1)
+
+    source.emit({ data: degenerateData(), ...FRAME_BOX, tabId: 'tab-1' })
+    await probe.waitFor(() => probe.binaries.length === 1, 'the first frame to arrive')
   })
 })

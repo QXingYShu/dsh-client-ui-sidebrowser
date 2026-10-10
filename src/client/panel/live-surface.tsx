@@ -1566,24 +1566,36 @@ export function LiveSurface(props: LiveSurfaceProps): React.ReactElement {
   // silent no-op — and without it every scroll gesture also scrolls the
   // sidebar, which is the one thing a control inside the sidebar must not do.
   //
-  // ## Why the default is ALWAYS prevented now
+  // ## Why the default is ALWAYS prevented
   //
   // It used to be prevented only when the send succeeded, and the reasoning was
   // sound as far as it went: a control that swallows what it cannot deliver gives
   // the user nothing. What that missed is where the gesture goes instead. The live
   // surface is a fixed, `overflow: hidden` box inside the sidebar column, so it is
   // not itself scrollable — the event's default action therefore scrolls the
-  // nearest SCROLLABLE ANCESTOR, which is the shell's conversation column. The
-  // panel rides inside that column, so the whole live view slid up out of sight
-  // and the dark column background came down over it: the reported "a black
-  // curtain descends from the top and gradually covers the page", happening
-  // sometimes because it needed the transport to be mid-reconnect.
+  // nearest SCROLLABLE ANCESTOR, which is the shell's conversation column, and the
+  // gesture is delivered to the wrong thing entirely.
   //
   // So the gesture belongs to the surface unconditionally, and not losing it is
   // the transport's problem instead of the user's: a wheel the transport refuses
   // is accumulated and replayed as soon as the transport is back. The user gets
   // one of the two acceptable outcomes — the page scrolls, or the page scrolls a
   // moment later — instead of the page being thrown away under them.
+  //
+  // ## One claim that used to be here, and is not true
+  //
+  // An earlier version of this comment said the escaped gesture WAS the reported
+  // black curtain — that the whole live view had slid up out of sight while the
+  // column background came down over it. That was reasoned from the symptom and
+  // not from the pixels, and the pixels refute it: in the user's screenshots the
+  // panel's own chrome (the tab strip, the URL bar) has not moved at all, and it
+  // would have moved with the column. The curtain is INSIDE the picture — frames
+  // whose upper region is the page's own background, which is the fault
+  // `ScreencastBridge`'s scroll fallback exists for. See
+  // `docs/HANDOFF-2026-10-06-flicker.md` and the scroll gate.
+  //
+  // The unconditional `preventDefault` stays, because it is right for the reason
+  // above rather than for the one that was retracted.
   /**
    * Send the scroll distance a refusing transport made us hold, if it will take it.
    *

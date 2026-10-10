@@ -353,7 +353,7 @@ describe('readLiveMeta', () => {
       frameId: 42,
       url: 'https://example.com/a b?q=中文',
       title: 'A title: 100% done',
-      viewport: '360x720@2',
+      viewport: '360x720@2', source: 'screencast',
     })
   })
 
@@ -366,7 +366,7 @@ describe('readLiveMeta', () => {
   })
 
   it('answers with empty fields rather than throwing on absent or broken values', () => {
-    expect(readLiveMeta(() => null)).toEqual({ frameId: 0, url: '', title: '', viewport: '' })
+    expect(readLiveMeta(() => null)).toEqual({ frameId: 0, url: '', title: '', viewport: '', source: 'screencast' })
     // A page title can hold a lone `%`, which decodeURIComponent throws on; a
     // diagnostic header must not be able to take down the view it describes.
     const broken: Record<string, string> = { 'x-dsh-title': '100% done', 'x-dsh-frame-id': 'not a number' }
@@ -413,7 +413,7 @@ describe('SideBrowserApi.liveFrame', () => {
       expect(result.value.kind).toBe('idle')
       // The identity still arrives with it: a held request that reported
       // nothing would lose the URL bar on an idle page.
-      expect(result.value.meta).toEqual({ frameId: 9, url: 'https://example.com/', title: '', viewport: '' })
+      expect(result.value.meta).toEqual({ frameId: 9, url: 'https://example.com/', title: '', viewport: '', source: 'screencast' })
       expect(stub.calls[0]).toBe('/api/sidebrowser/live/frame?since=9&wait=1000')
     })
   })
@@ -503,13 +503,13 @@ describe('LivePollLoop', () => {
   /** A `204`-shaped answer. */
   const idle = (frameId = 5): SideBrowserResult<LiveFrameResponse> => ({
     ok: true,
-    value: { kind: 'idle', meta: { frameId, url: 'https://example.com/', title: 'Example', viewport: '' } },
+    value: { kind: 'idle', meta: { frameId, url: 'https://example.com/', title: 'Example', viewport: '', source: 'screencast' } },
   })
 
   /** A `200`-shaped answer carrying one frame. */
   const withFrame = (frameId = 5): SideBrowserResult<LiveFrameResponse> => ({
     ok: true,
-    value: { kind: 'frame', meta: { frameId, url: 'https://example.com/', title: 'Example', viewport: '' }, data: frameBytes(360, 720) },
+    value: { kind: 'frame', meta: { frameId, url: 'https://example.com/', title: 'Example', viewport: '', source: 'screencast' }, data: frameBytes(360, 720) },
   })
 
   /**
@@ -569,11 +569,11 @@ describe('LivePollLoop', () => {
     // only a failure drops it, and it costs exactly one extra frame.
     const requested: number[] = []
     const answers: Array<SideBrowserResult<LiveFrameResponse>> = [
-      { ok: true, value: { kind: 'idle', meta: { frameId: 84, url: '', title: '', viewport: '' } } },
+      { ok: true, value: { kind: 'idle', meta: { frameId: 84, url: '', title: '', viewport: '', source: 'screencast' } } },
       { ok: false, error: 'the browser was disposed' },
       // After the restart the Host is counting again from low numbers.
-      { ok: true, value: { kind: 'idle', meta: { frameId: 1, url: '', title: '', viewport: '' } } },
-      { ok: true, value: { kind: 'idle', meta: { frameId: 2, url: '', title: '', viewport: '' } } },
+      { ok: true, value: { kind: 'idle', meta: { frameId: 1, url: '', title: '', viewport: '', source: 'screencast' } } },
+      { ok: true, value: { kind: 'idle', meta: { frameId: 2, url: '', title: '', viewport: '', source: 'screencast' } } },
     ]
     let index = 0
     const loop = new LivePollLoop({
@@ -581,7 +581,7 @@ describe('LivePollLoop', () => {
         requested.push(params.since)
         const answer = answers[Math.min(index, answers.length - 1)]
         index += 1
-        return Promise.resolve(answer ?? { ok: true, value: { kind: 'idle', meta: { frameId: 0, url: '', title: '', viewport: '' } } })
+        return Promise.resolve(answer ?? { ok: true, value: { kind: 'idle', meta: { frameId: 0, url: '', title: '', viewport: '', source: 'screencast' } } })
       },
       input: () => Promise.resolve({ ok: true, value: null }),
       onState: () => {},
@@ -611,7 +611,7 @@ describe('LivePollLoop', () => {
         requested.push(params.since)
         return Promise.resolve({
           ok: true,
-          value: { kind: 'idle', meta: { frameId: 10 + requested.length, url: '', title: '', viewport: '' } },
+          value: { kind: 'idle', meta: { frameId: 10 + requested.length, url: '', title: '', viewport: '', source: 'screencast' } },
         })
       },
       input: () => Promise.resolve({ ok: true, value: null }),
@@ -872,7 +872,7 @@ describe('LivePollLoop', () => {
       ok: true,
       value: {
         kind: 'frame',
-        meta: { frameId, url: 'https://example.com/', title: 'Example', viewport: '' },
+        meta: { frameId, url: 'https://example.com/', title: 'Example', viewport: '', source: 'screencast' },
         data: frameBytes(360, 720, [marker, marker + 1, marker + 2]),
       },
     })
@@ -972,7 +972,7 @@ describe('LivePollLoop timing under a restarting Host', () => {
     frameId: 1,
     url: 'https://example.com/',
     title: 'Example',
-    viewport: '360x720@1',
+    viewport: '360x720@1', source: 'screencast',
   } as const
 
   /** No modifier held, for the input measurements below. */
@@ -1059,13 +1059,13 @@ describe('LivePollLoop timing under a restarting Host', () => {
     const requests: number[] = []
     const answers: Array<SideBrowserResult<LiveFrameResponse>> = [
       { ok: false, error: 'the browser was disposed' },
-      { ok: true, value: { kind: 'idle', meta: { frameId: 1, url: '', title: '', viewport: '' } } },
-      { ok: true, value: { kind: 'idle', meta: { frameId: 2, url: '', title: '', viewport: '' } } },
+      { ok: true, value: { kind: 'idle', meta: { frameId: 1, url: '', title: '', viewport: '', source: 'screencast' } } },
+      { ok: true, value: { kind: 'idle', meta: { frameId: 2, url: '', title: '', viewport: '', source: 'screencast' } } },
     ]
     const loop = new LivePollLoop({
       frame: params => {
         requests.push(params.since)
-        return Promise.resolve(answers.shift() ?? { ok: true, value: { kind: 'idle', meta: { frameId: 0, url: '', title: '', viewport: '' } } })
+        return Promise.resolve(answers.shift() ?? { ok: true, value: { kind: 'idle', meta: { frameId: 0, url: '', title: '', viewport: '', source: 'screencast' } } })
       },
       input: async () => ({ ok: true, value: null }),
       onState: () => {},
@@ -1099,11 +1099,11 @@ describe('LivePollLoop timing under a restarting Host', () => {
       onState: state => { states.push(state) },
     })
     const idle = (frameId: number): SideBrowserResult<LiveFrameResponse> => ({
-      ok: true, value: { kind: 'idle', meta: { frameId, url: '', title: '', viewport: '' } },
+      ok: true, value: { kind: 'idle', meta: { frameId, url: '', title: '', viewport: '', source: 'screencast' } },
     })
     const picture = (frameId: number, width: number): SideBrowserResult<LiveFrameResponse> => ({
       ok: true,
-      value: { kind: 'frame', meta: { frameId, url: '', title: '', viewport: '' }, data: frameBytes(width, 200) },
+      value: { kind: 'frame', meta: { frameId, url: '', title: '', viewport: '', source: 'screencast' }, data: frameBytes(width, 200) },
     })
     let made = 0
     vi.stubGlobal('URL', Object.assign(URL, {
@@ -1517,7 +1517,7 @@ describe('useLiveSocket', () => {
     vi.stubGlobal('fetch', (input: string) => {
       polls.push(input)
       return Promise.resolve(new Response(
-        JSON.stringify({ ok: true, value: { kind: 'idle', meta: { frameId: 3, url: '', title: '', viewport: '' } } }),
+        JSON.stringify({ ok: true, value: { kind: 'idle', meta: { frameId: 3, url: '', title: '', viewport: '', source: 'screencast' } } }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       ))
     })

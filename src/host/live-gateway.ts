@@ -212,6 +212,20 @@ const VIEWPORT_APPLY_BUDGET_MS = 250
 const EMPTY_META: LiveMetaPayload = { t: 'meta', id: '', url: '', title: '', phase: 'detached' }
 
 /**
+ * Tell a socket which path produced the frames it is receiving or about to.
+ *
+ * A separate message rather than a field on every frame, because a binary packet
+ * has nowhere to put it and the answer changes on a gesture rather than on a
+ * repaint. The client treats an unheard-of `t` as noise, so an older panel that
+ * predates this simply ignores it.
+ * @param source - the path the most recent frame came from.
+ * @returns the message to send.
+ */
+function frameSourceMessage(source: FrameSource): Record<string, unknown> {
+  return { t: 'frame-source', source }
+}
+
+/**
  * Resolve after `ms`, without holding the event loop open.
  *
  * Used to bound a race, not to do work: the losing side is deliberately abandoned,
@@ -296,6 +310,15 @@ const JSON_HEADERS = {
  * plugin must compile and be testable on its own, before (or without) the CDP
  * bridge that produces these values.
  */
+/**
+ * The two ways a live frame can be produced.
+ *
+ * Named once because three places carry it — the frame, the cached frame behind
+ * it, and the socket message that announces a change — and a literal repeated
+ * three times is a literal that eventually disagrees with itself.
+ */
+export type FrameSource = 'screencast' | 'capture'
+
 export interface ScreencastFrame {
   /** Base64 JPEG with no `data:` prefix; decoding it is the client's job. */
   data: string
@@ -320,6 +343,20 @@ export interface ScreencastFrame {
    * a click, and the content width to know the page wants more room than it has.
    */
   viewport?: PageViewportFacts
+  /**
+   * Which path produced this frame.
+   *
+   * The bridge is the only thing that sets it, and the two values are the two
+   * sources it owns: a screencast, which presents whatever the compositor last
+   * presented, and a capture, which makes Chrome produce a frame. Absent means
+   * `screencast`, which is what every frame was before the scroll fallback
+   * existed.
+   *
+   * Spelled out here rather than imported from the bridge on purpose: this
+   * interface is structural and the gateway compiles and is testable without the
+   * CDP half, which is a property worth more than one shared type alias.
+   */
+  source?: FrameSource
 }
 
 /** The viewport the Host is emulating for the mirrored page. */
@@ -661,6 +698,14 @@ interface LatestFrame {
    * report the same facts about the same picture.
    */
   frame?: { width: number, height: number, viewport?: PageViewportFacts }
+  /**
+   * Which path produced the picture being served.
+   *
+   * Kept beside the packet for the same reason the geometry is: the response
+   * headers describe the frame the client HOLDS, and a 204 still has to describe
+   * it. Absent means `screencast`.
+   */
+  source?: FrameSource
 }
 
 /** How a parked poll ended. */
@@ -743,6 +788,141 @@ export function decodeFramePacket(packet: Buffer): LiveFramePacket | undefined {
 function clampUint32(value: number): number {
   if (!Number.isFinite(value)) return 0
   return Math.min(Math.max(Math.round(value), 0), 0xffffffff)
+}
+
+// ---------------------------------------------------------------------------
+// Degenerate frames
+// ---------------------------------------------------------------------------
+
+/**
+ * What the guard needs to know about one frame, and nothing more.
+ *
+ * `byteLength` is JPEG bytes — not the base64 text, and not the packet, which is
+ * {@link FRAME_HEADER_BYTES} larger — so the ratio below is the same number
+ * whichever transport is asking about it.
+ */
+export interface FrameFacts {
+  width: number
+  height: number
+  byteLength: number
+  /** The tab this picture is of; absent when the caller cannot say. */
+  tabId?: string
+}
+
+/**
+ * Encoded bytes per pixel below which a frame is not a picture of a page.
+ *
+ * Measured at 804x1136, on the machine and page where this was reported: a
+ * degenerate frame is 2000-6484 bytes (0.002-0.007 B/px) and a real one is
+ * 120000-197000 (0.13-0.22 B/px). The threshold sits an order of magnitude above
+ * the first population and far below the second, because they are that far
+ * apart. It is a RATIO rather than a byte count because the ratio is
+ * scale-invariant: a narrow panel's healthy frame is a fraction of a wide one's
+ * bytes while being every bit as much of a picture.
+ */
+export const DEGENERATE_BPP_THRESHOLD = 0.02
+
+/**
+ * How many degenerate frames may be held in a row before one is shown anyway.
+ *
+ * Without a cap a page that is genuinely a blank surface — a document that has
+ * not painted yet, a print stylesheet, a deliberately empty page — would never be
+ * shown, and the panel would sit on whatever it saw last. Three is long enough to
+ * cover the band this exists for and short enough that a real blank page appears
+ * within about a tenth of a second.
+ */
+const MAX_HELD_FRAMES = 3
+
+/** How long degenerate frames may be held before one is shown anyway. */
+const HELD_FRAME_TIMEOUT_MS = 1_000
+
+/**
+ * Is this frame too empty to be a picture of a page?
+ *
+ * Structural and pure, so the rule can be tested without a gateway. Every way it
+ * declines to answer is deliberate:
+ *
+ * - **No previous frame means no answer.** Nothing is being held, so "hold this"
+ *   would mean "show nothing", which is worse than showing a poor frame. This is
+ *   also what keeps a session's first frame visible — and that frame is often
+ *   `about:blank`.
+ * - **A different tab is not a comparison.** A frame only means something against
+ *   a frame of the same page; measuring the new page against the old page's
+ *   picture is how a tab switch would show the previous tab for a second.
+ * - **A different size is not a comparison either.** A resized panel legitimately
+ *   produces a differently shaped frame, and the byte count moves with the area.
+ * @param candidate - the frame about to be broadcast.
+ * @param previous - the last frame that was broadcast, or undefined if none was.
+ * @returns true when the frame should be held rather than broadcast.
+ */
+export function isDegenerateFrame(candidate: FrameFacts, previous?: FrameFacts): boolean {
+  if (previous === undefined) return false
+  if (candidate.tabId !== undefined && previous.tabId !== undefined && candidate.tabId !== previous.tabId) return false
+  if (candidate.width !== previous.width || candidate.height !== previous.height) return false
+  const area = candidate.width * candidate.height
+  if (!Number.isFinite(area) || area <= 0) return false
+  return candidate.byteLength / area < DEGENERATE_BPP_THRESHOLD
+}
+
+/** A guard's answer for one frame, plus the little state that answer needs. */
+export interface FlatFrameGuard {
+  /**
+   * Should this frame be held instead of broadcast?
+   * @param candidate - the frame about to be broadcast.
+   * @param previous - the last frame that was broadcast, or undefined if none was.
+   * @returns true to hold the frame, false to broadcast it.
+   */
+  shouldDrop(candidate: FrameFacts, previous?: FrameFacts): boolean
+  /**
+   * Forget the streak.
+   *
+   * For a caller whose question has changed underneath the guard: the source
+   * stopped, the tab moved, someone else is about to produce frames. Without it
+   * a streak from the previous page could suppress the first frames of the next.
+   */
+  reset(): void
+}
+
+/**
+ * Build a guard that holds degenerate frames, but only for a bounded while.
+ *
+ * The streak lives here rather than at the call site so that the two halves of
+ * "hold it, but not forever" cannot drift apart: the count and the clock are what
+ * make the same decision, and a caller keeping one of them would be re-deriving
+ * the other.
+ * @param options - the two limits; both default to the measured values above.
+ * @returns the guard.
+ */
+export function createFlatFrameGuard(options: { maxConsecutive?: number, maxHoldMs?: number } = {}): FlatFrameGuard {
+  const maxConsecutive = options.maxConsecutive ?? MAX_HELD_FRAMES
+  const maxHoldMs = options.maxHoldMs ?? HELD_FRAME_TIMEOUT_MS
+  let held = 0
+  let since: number | undefined
+  return {
+    shouldDrop(candidate, previous) {
+      if (!isDegenerateFrame(candidate, previous)) {
+        // A good frame ends the streak — and so does a comparison that could not
+        // be made, which is the same thing from here: nothing to hold on to.
+        held = 0
+        since = undefined
+        return false
+      }
+      // Out of patience: show the frame and start over. The client is better off
+      // seeing an empty page than seeing a stale picture of a different one.
+      if (held >= maxConsecutive || (since !== undefined && Date.now() - since >= maxHoldMs)) {
+        held = 0
+        since = undefined
+        return false
+      }
+      if (held === 0) since = Date.now()
+      held += 1
+      return true
+    },
+    reset() {
+      held = 0
+      since = undefined
+    },
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1371,58 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
   /** Monotonic frame id, shared by both transports. */
   let nextFrameId = 1
 
+  /** Holds degenerate frames so a band of background is never painted over the page. */
+  const flatFrameGuard = createFlatFrameGuard()
+
+  /** How many frames this session has held; the diagnostics line reports it. */
+  let heldFrames = 0
+
+  /**
+   * The source of the most recent frame, so a change in it is announced once.
+   *
+   * A socket has no headers, and the source is host-wide rather than per-viewer
+   * — every viewer is looking at the same page through the same source — so one
+   * message broadcast on a change, plus one on attach, is the whole protocol.
+   * Sending it per frame would be a JSON message beside every picture.
+   */
+  let broadcastSource: FrameSource = 'screencast'
+
+  /**
+   * The guard's view of the frame about to be broadcast.
+   *
+   * The byte count comes from `Buffer.byteLength(..., 'base64')`, which answers
+   * the decoded length without materialising the buffer. That was checked
+   * against `Buffer.from(...).length` on empty, padded and unpadded input before
+   * being relied on, because the guard's whole decision is a ratio and a
+   * systematically wrong numerator would be invisible.
+   */
+  function candidateFacts(frame: ScreencastFrame): FrameFacts {
+    return {
+      width: frame.width,
+      height: frame.height,
+      byteLength: Buffer.byteLength(frame.data, 'base64'),
+      tabId: frame.tabId,
+    }
+  }
+
+  /**
+   * The guard's view of the last frame that was broadcast, if it can be compared.
+   *
+   * Undefined when the cached frame carries no geometry, which makes the guard
+   * decline to answer rather than guess: a comparison needs both sizes, and a
+   * wrong "degenerate" verdict would hold a frame that is the only picture the
+   * client has.
+   */
+  function previousFrameFacts(): FrameFacts | undefined {
+    if (latest?.frame === undefined) return undefined
+    return {
+      width: latest.frame.width,
+      height: latest.frame.height,
+      byteLength: latest.packet.length - FRAME_HEADER_BYTES,
+      tabId: latest.tabId,
+    }
+  }
+
   /** Polls currently parked in {@link waitForFrame}. */
   const pollWaiters = new Set<PollWaiter>()
 
@@ -1298,8 +1530,27 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
    * be connected.
    */
   function broadcastFrame(frame: ScreencastFrame): void {
+    // A degenerate frame is held, not broadcast — and holding it costs nothing,
+    // because both transports are "the newest frame wins": a socket viewer is
+    // sent nothing and its `<img>` keeps the picture it has, and a parked poll is
+    // answered 204 and the panel keeps the frame it holds. So "keep showing the
+    // last good frame" is the absence of a send, and the Host does not have to
+    // re-transmit anything.
+    //
+    // Deliberately BEFORE the id is assigned: an id that does not advance is what
+    // tells a polling client nothing new happened, and advancing it for a picture
+    // nobody will see would claim a change that did not occur.
+    if (flatFrameGuard.shouldDrop(candidateFacts(frame), previousFrameFacts())) {
+      heldFrames += 1
+      return
+    }
     const id = nextFrameId++
     let packet: Buffer | undefined
+    // Announced only once the frame is real: if the encode fails there is no
+    // picture to describe, and a source message that arrives alone would tell a
+    // client the picture it is holding came from somewhere it did not.
+    let announceSource = false
+    const source: FrameSource = frame.source ?? 'screencast'
     try {
       // Encoded once and shared: the packet is immutable, and decoding the
       // base64 per viewer would be the single most expensive thing here.
@@ -1317,7 +1568,12 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
         // picture being sent, so it belongs to that picture and not to a later
         // poll. A frame arriving with no measurement simply omits the headers.
         frame: { width: frame.width, height: frame.height, ...(frame.viewport === undefined ? {} : { viewport: frame.viewport }) },
+        // Which path made this picture, so a response can say whether the frame
+        // the client holds came from the screencast or from the scroll fallback.
+        ...(frame.source === undefined ? {} : { source: frame.source }),
       }
+      announceSource = source !== broadcastSource
+      broadcastSource = source
     } catch {
       // `encodeFramePacket` cannot throw (it clamps), but `onFrame` is called
       // from the bridge's own emit loop and a throw here would propagate into it
@@ -1330,6 +1586,10 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
         if (packet === undefined) break
         if (!withinBackPressure(socket, maxBufferedBytes)) continue
         try {
+          // Before the picture it describes, so a client that reads the message
+          // and then the frame has one consistent answer rather than a frame
+          // arriving first and being attributed to the previous source.
+          if (announceSource) sendText(socket, frameSourceMessage(source))
           socket.send(packet)
           // The page's geometry as a small JSON message beside the picture, for
           // the same reason the poll path carries it in headers: a binary frame
@@ -1457,6 +1717,10 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
    */
   function dropStaleFrame(): void {
     latest = undefined
+    // The streak goes with the frame: it describes frames of a page the client
+    // has just left, and carrying it over would let the previous page's held
+    // frames suppress the first real ones of the page now being shown.
+    flatFrameGuard.reset()
     // The meta cache is invalidated with it so the next poll re-reads the page's
     // identity instead of serving the previous tab's title and url for up to a
     // whole meta interval.
@@ -1472,6 +1736,9 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
     unsubscribeFrames = undefined
     unsubscribeTabChange?.()
     unsubscribeTabChange = undefined
+    // A stopped source starts its next streak from nothing. The guard is about
+    // one run of frames, and this ends the run.
+    flatFrameGuard.reset()
   }
 
   /**
@@ -1738,6 +2005,10 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
     socket.on('error', () => undefined)
     socket.on('close', () => { releaseSocket(socket) })
 
+    // A viewer that attaches mid-gesture needs the current source before the
+    // first frame it receives, for the same reason it needs the page identity:
+    // it has nothing to compare it against, and `screencast` would be a guess.
+    sendText(socket, frameSourceMessage(broadcastSource))
     acquire()
     // A viewer that attaches mid-stream still needs to know what it is looking
     // at, and it has no frames yet, so meta is forced rather than deduplicated.
@@ -1847,6 +2118,11 @@ function frameHeaders(frame: LatestFrame | undefined, meta: LiveMetaPayload, vie
     // The frame's own viewport, because that is the size the picture was
     // actually captured at rather than the size in force when it was served.
     'x-dsh-viewport': frame?.viewport ?? viewport,
+    // Which path produced the frame being served, and it is sent on the 204 as
+    // well as the 200: the value describes the picture the client HOLDS, in the
+    // same way `x-dsh-frame-id` does, so a client that reads it only from a 200
+    // would see it disappear every time the page held still.
+    'x-dsh-frame-source': frame?.source ?? 'screencast',
     // Absent until the first measurement lands; before that the emulated viewport
     // above is the best honest answer, and a guessed layout width would be worse
     // than none.

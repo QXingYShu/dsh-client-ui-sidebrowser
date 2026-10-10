@@ -54,7 +54,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 
 const { BrowserDriver, BrowserError } = await import('../src/browser/driver.ts')
 const { ScreencastBridge, clampFrameQuality } = await import('../src/browser/screencast-bridge.ts')
-import type { BrowserDriver as BrowserDriverType, BrowserTabInfo, PageViewportFacts, ScreencastFrameEvent, ScreencastOptions } from '../src/browser/driver.ts'
+import type { BrowserDriver as BrowserDriverType, BrowserTabInfo, FrameCaptureRequest, PageViewportFacts, ScreencastFrameEvent, ScreencastOptions } from '../src/browser/driver.ts'
 import type { ScreencastFrame } from '../src/browser/screencast-bridge.ts'
 import { makeTab } from './helpers.ts'
 
@@ -112,6 +112,18 @@ interface BridgeHarness {
   renderRatioApplies: (requested: number) => number
   /** Make the next `setDeviceScaleFactor` call fail, as a relaunch would. */
   failNextRenderRatio: (failure: Error) => void
+  /** Fire the scroll signal, once per gesture event, as the driver does. */
+  scroll: () => void
+  /** The capture requests the bridge made, in order. */
+  captures: Array<{ request: FrameCaptureRequest, tabId: string | undefined }>
+  /** Make the next capture fail, as a dead session or a dead browser would. */
+  failNextCapture: (failure: Error) => void
+  /** The base64 payload the fake capture answers with. */
+  setCaptureAnswer: (data: string) => void
+  /** Hold every capture open on `gate`, so a slow capture can be tested. */
+  holdCaptures: (gate: Promise<void>) => void
+  /** Let held captures finish. */
+  releaseCaptures: () => void
 }
 
 /**
@@ -136,6 +148,11 @@ function makeBridgeHarness(options: { tabs?: BrowserTabInfo[] } = {}): BridgeHar
   let listings = 0
   let ratioFailure: Error | undefined
   let measurements = 0
+  let captureFailure: Error | undefined
+  let captureData = 'CAPTURED-JPEG'
+  let captureGate: Promise<void> | undefined
+  const scrollListeners = new Set<() => void>()
+  const captures: Array<{ request: FrameCaptureRequest, tabId: string | undefined }> = []
   // The page the fake describes: narrower than its own layout viewport by the
   // scrollbar, and wider than that because it overflows.
   let viewportFacts: PageViewportFacts = { layoutWidth: 526, layoutHeight: 816, clientWidth: 527, contentWidth: 960 }
@@ -181,6 +198,21 @@ function makeBridgeHarness(options: { tabs?: BrowserTabInfo[] } = {}): BridgeHar
       calls.push(`setDeviceMetrics(${String(tabId)})`)
       viewports.push({ size, tabId })
     },
+    onUserScroll: (listener: () => void): (() => void) => {
+      scrollListeners.add(listener)
+      return () => { scrollListeners.delete(listener) }
+    },
+    captureFrame: async (request: FrameCaptureRequest, tabId?: string): Promise<string> => {
+      calls.push(`captureFrame(${String(tabId)})`)
+      captures.push({ request, tabId })
+      if (captureFailure !== undefined) {
+        const failure = captureFailure
+        captureFailure = undefined
+        throw failure
+      }
+      if (captureGate !== undefined) await captureGate
+      return captureData
+    },
   } as unknown as Driver
 
   const harness: BridgeHarness = {
@@ -198,6 +230,14 @@ function makeBridgeHarness(options: { tabs?: BrowserTabInfo[] } = {}): BridgeHar
     renderRatioApplies: requested => requested,
     failNextRenderRatio: (failure: Error) => { ratioFailure = failure },
     setTabs: (next: BrowserTabInfo[]) => { tabs = next },
+    scroll: () => {
+      for (const listener of [...scrollListeners]) listener()
+    },
+    captures,
+    failNextCapture: (failure: Error) => { captureFailure = failure },
+    setCaptureAnswer: (data: string) => { captureData = data },
+    holdCaptures: (gate: Promise<void>) => { captureGate = gate },
+    releaseCaptures: () => { captureGate = undefined },
     emit: (frame: ScriptedFrame, tabId = 'tab-1') => {
       const event: ScreencastFrameEvent = {
         data: frame.data,
@@ -1612,6 +1652,200 @@ describe('encoder quality', () => {
     expect(clampFrameQuality(90)).toBe(90)
     expect(clampFrameQuality(4000)).toBe(100)
     expect(clampFrameQuality(85.6)).toBe(86)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The scroll fallback
+// ---------------------------------------------------------------------------
+
+describe('frames during a scroll gesture', () => {
+  /** The gap the capture loop runs at, mirrored from the bridge. */
+  const TICK_MS = 66
+
+  /** The gap after the last wheel at which the screencast takes over again. */
+  const SETTLE_MS = 250
+
+  /**
+   * Start a bridge with a tab, and collect the frames it publishes.
+   *
+   * The frames go through `onFrame`, which is the same seam the gateway
+   * subscribes at — so what is asserted here is what a viewer would receive,
+   * not an internal decision to send.
+   */
+  async function runningBridge(quality?: number): Promise<{
+    harness: BridgeHarness
+    bridge: InstanceType<typeof ScreencastBridge>
+    frames: ScreencastFrame[]
+  }> {
+    const harness = makeBridgeHarness()
+    const bridge = new ScreencastBridge(harness.driver, {
+      onError: harness.onError,
+      ...(quality === undefined ? {} : { quality }),
+    })
+    const frames: ScreencastFrame[] = []
+    bridge.onFrame(frame => { frames.push(frame) })
+    await bridge.start()
+    return { harness, bridge, frames }
+  }
+
+  it('drops the screencast while it is running and publishes captures instead', async () => {
+    // The screencast is exactly what cannot be trusted mid-scroll: it presents
+    // whatever the compositor last presented, which can be a band of background
+    // over the page. So its frames are dropped rather than forwarded, and the
+    // captures — which make Chrome produce a frame — are what the client gets.
+    const { harness, bridge, frames } = await runningBridge()
+    harness.emit({ data: 'FROM-SCREENCAST', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames).toHaveLength(1)
+
+    harness.scroll()
+    harness.emit({ data: 'STILL-FROM-SCREENCAST', deviceWidth: 536, deviceHeight: 757 })
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+
+    expect(frames).toHaveLength(2)
+    expect(frames[1]?.data).toBe('CAPTURED-JPEG')
+    expect(frames[1]?.source).toBe('capture')
+    bridge.stop()
+  })
+
+  it('publishes a captured frame at the size of the frames around it', async () => {
+    // The two paths were measured to agree exactly, so a gesture must not change
+    // the picture's size: a client that receives a differently sized frame at the
+    // moment a scroll starts draws it at a different scale, which reads as the
+    // page jumping.
+    const { harness, bridge, frames } = await runningBridge()
+    harness.emit({ data: 'FROM-SCREENCAST', deviceWidth: 536, deviceHeight: 757 })
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    expect(frames[1]?.width).toBe(frames[0]?.width)
+    expect(frames[1]?.height).toBe(frames[0]?.height)
+    bridge.stop()
+  })
+
+  it('encodes captures at the same legibility floor as the screencast', async () => {
+    // One picture, one quality: a fallback that encoded more cheaply would look
+    // different for the length of every gesture, which is a worse artefact than
+    // the one it is fixing.
+    const { harness, bridge } = await runningBridge(60)
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    expect(harness.captures[0]?.request.quality).toBe(85)
+    bridge.stop()
+  })
+
+  it('hands the live view back to the screencast once the gesture stops', async () => {
+    const { harness, bridge, frames } = await runningBridge()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(SETTLE_MS)
+    harness.emit({ data: 'BACK-FROM-SCREENCAST', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames.at(-1)?.data).toBe('BACK-FROM-SCREENCAST')
+    expect(frames.at(-1)?.source).toBeUndefined()
+    bridge.stop()
+  })
+
+  it('stays in the fallback while the wheels keep coming', async () => {
+    // The settle timer is re-armed by every wheel, so a long gesture is one
+    // gesture: a fallback that timed out mid-scroll would hand the picture back
+    // to the path that is wrong precisely while the user is still scrolling.
+    const { harness, bridge, frames } = await runningBridge()
+    for (let i = 0; i < 4; i += 1) {
+      harness.scroll()
+      await vi.advanceTimersByTimeAsync(200)
+    }
+    harness.emit({ data: 'FROM-SCREENCAST', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames.some(frame => frame.data === 'FROM-SCREENCAST')).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(SETTLE_MS)
+    harness.emit({ data: 'AFTER', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames.at(-1)?.data).toBe('AFTER')
+    bridge.stop()
+  })
+
+  it('never has two captures in flight at once', async () => {
+    // Two captures in flight produce two frames of two moments, and the one that
+    // resolves second is not necessarily the newer picture. So a capture that
+    // outlives its tick makes that tick a no-op.
+    const { harness, bridge } = await runningBridge()
+    let release = (): void => undefined
+    const held = new Promise<void>(resolve => { release = resolve })
+    harness.holdCaptures(held)
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    expect(harness.captures).toHaveLength(1)
+    // Keep the gesture alive while the capture hangs, or the settle timer ends it
+    // and the loop is torn down — which is correct behaviour and would make this
+    // case pass for the wrong reason.
+    for (let i = 0; i < 3; i += 1) {
+      harness.scroll()
+      await vi.advanceTimersByTimeAsync(200)
+      expect(harness.captures).toHaveLength(1)
+    }
+    release()
+    harness.releaseCaptures()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS * 2)
+    // Deliberately not an exact count: once the loop is free, every tick produces
+    // one, and how many fit in the window is a timing detail rather than the
+    // property under test. What matters is that it did NOT stay stuck at one.
+    expect(harness.captures.length).toBeGreaterThan(1)
+    bridge.stop()
+  })
+
+  it('stands down after repeated capture failures, and says so once', async () => {
+    // A browser that has gone away fails every attempt, so the count is what
+    // stops the asking; and the report is deduplicated because a per-attempt
+    // error would be one line every 66 ms for one problem.
+    const { harness, bridge, frames } = await runningBridge()
+    harness.emit({ data: 'FROM-SCREENCAST', deviceWidth: 536, deviceHeight: 757 })
+    harness.scroll()
+    for (let i = 0; i < 3; i += 1) {
+      harness.failNextCapture(new Error('the session is gone'))
+      await vi.advanceTimersByTimeAsync(TICK_MS)
+    }
+    expect(harness.onError).toHaveBeenCalledTimes(1)
+
+    // And the screencast is presenting frames again, which matters more than the
+    // report: a failed fallback must not leave the live view with no source.
+    harness.emit({ data: 'AFTER-FAILURE', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames.at(-1)?.data).toBe('AFTER-FAILURE')
+    bridge.stop()
+  })
+
+  it('stops capturing when the bridge stops', async () => {
+    // The teardown has to reach the loop as well as the listeners. Captures
+    // themselves stop either way - `stop()` clears the target, so a tick finds no
+    // tab and returns - so what is asserted is the timer: an interval left running
+    // in the Host is a live view that is gone but still costs, and it is also what
+    // holds the process open at shutdown.
+    const { harness, bridge } = await runningBridge()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    const before = harness.captures.length
+    bridge.stop()
+    await vi.advanceTimersByTimeAsync(SETTLE_MS * 4)
+    expect(harness.captures).toHaveLength(before)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('ignores a scroll gesture when it is not streaming anything', async () => {
+    // A wheel with no screencast running is a gesture for whoever owns the live
+    // view — or for nobody. Capturing here would be a second source racing the
+    // real one.
+    //
+    // Asserted on the timers rather than on the captures, because the capture
+    // itself would no-op for want of a tab either way: the thing that would
+    // actually go wrong is an interval left running behind a gesture nobody asked
+    // the bridge to serve.
+    const harness = makeBridgeHarness({ tabs: [] })
+    const bridge = new ScreencastBridge(harness.driver)
+    bridge.onFrame(() => undefined)
+    await bridge.start()
+    const timers = vi.getTimerCount()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    expect(harness.captures).toEqual([])
+    expect(vi.getTimerCount()).toBe(timers)
+    bridge.stop()
   })
 })
 

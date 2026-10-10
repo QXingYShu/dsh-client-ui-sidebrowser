@@ -972,7 +972,7 @@ export function SideBrowserPanel(props: SideBrowserPanelProps): React.ReactEleme
   const paintSummary = paint === undefined
     ? ''
     : ` · paint ${String(paint.paintMeanMs)}/${String(paint.paintP95Ms)}ms dec ${String(paint.decodeMeanMs)} ${String(paint.fps)}fps`
-  const diagnostics = `build ${BUILD_STAMP} · phase ${phase} · frame ${live.frame === undefined ? 'none' : `#${live.frame.id} ${live.frame.data.length}b`} · poll ${live.polling ? 'busy' : 'idle'} · live ${socket.transport}/${socket.state}${socket.frame === undefined ? ' no frames' : ` ${socket.frame.seq} frames ${socket.frame.width}×${socket.frame.height}`}${shownError === undefined ? '' : ` · error ${shownError}`}${reportProblem === undefined ? '' : ` · REPORT ${reportProblem}`}${paintSummary} · ${document.visibilityState}${document.hasFocus() ? '' : ' unfocused'}`
+  const diagnostics = `build ${BUILD_STAMP} · phase ${phase} · frame ${live.frame === undefined ? 'none' : `#${live.frame.id} ${live.frame.data.length}b`} · poll ${live.polling ? 'busy' : 'idle'} · live ${socket.transport}/${socket.state}${socket.frame === undefined ? ' no frames' : ` ${socket.frame.seq} frames ${socket.frame.width}×${socket.frame.height}`}${socket.meta === undefined ? '' : ` · src ${socket.meta.source}`}${shownError === undefined ? '' : ` · error ${shownError}`}${reportProblem === undefined ? '' : ` · REPORT ${reportProblem}`}${paintSummary} · ${document.visibilityState}${document.hasFocus() ? '' : ' unfocused'}`
   // The short form of the same fact, for a tooltip. This is what replaced the
   // always-on hint line: the user can ask "is it still working" and hover, and
   // nothing is given up to answer a question they did not ask.

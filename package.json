@@ -99,7 +99,8 @@
     "verify:ime:uplink": "node --experimental-transform-types scripts/verify-ime-uplink.mjs",
     "prepare": "tsdown",
     "prepack": "pnpm run build",
-    "verify:live:streaming": "node scripts/verify-live-streaming.mjs"
+    "verify:live:streaming": "node scripts/verify-live-streaming.mjs",
+    "verify:live:scroll": "node --experimental-transform-types scripts/verify-live-scroll.mjs"
   },
   "keywords": [
     "deepseek-harness",

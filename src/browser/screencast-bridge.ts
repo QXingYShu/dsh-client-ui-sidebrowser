@@ -121,6 +121,55 @@ function rearmSlackPx(armedEdge: number): number {
 }
 
 /**
+ * How long after the last wheel the capture fallback keeps running.
+ *
+ * A gesture is not over when the events stop: the compositor is still catching
+ * up on tiles it has not rasterised yet, which is the state the fallback exists
+ * to avoid presenting. Long enough to cover that tail, short enough that the
+ * screencast — which costs nothing while the page is still — takes over again
+ * promptly.
+ */
+const SCROLL_SETTLE_MS = 250
+
+/**
+ * The capture loop's interval, in milliseconds: about 15 frames a second.
+ *
+ * Measured on this machine, one `Page.captureScreenshot` at 536x757 CSS pixels
+ * (804x1136 at the panel's 1.5 ratio) takes 21.9 ms at the median and 30.4 ms at
+ * the 95th percentile, round trip included. 66 ms therefore leaves better than
+ * 2x headroom over the p95, and the loop is serial anyway: a capture that
+ * outlives its tick makes that tick a no-op rather than queueing a second.
+ *
+ * This is deliberately well below the screencast's own 30 fps ceiling. The
+ * fallback is the expensive path, it only runs during a gesture, and a picture
+ * that lags the wheel by 66 ms is a picture of a page that is still moving.
+ */
+const SCROLL_CAPTURE_INTERVAL_MS = 66
+
+/**
+ * Consecutive capture failures after which the fallback stands down.
+ *
+ * A browser that has gone away, a dead CDP session, a page that reports no
+ * viewport: none of them are fixed by capturing again, and every attempt costs a
+ * round trip while the client gets nothing. Three is enough to ride out one
+ * transient failure and short enough that a broken browser stops being asked.
+ */
+const SCROLL_CAPTURE_FAILURES = 3
+
+/**
+ * Set `SIDEBROWSER_SCROLL_MODE=0` to keep the screencast for scroll gestures.
+ *
+ * Two callers. The scroll gate's control needs the pre-fix behaviour to be
+ * reachable, because a gate that only ever sees the fixed behaviour cannot show
+ * that the fix is what changed the outcome — and a user whose browser reacts
+ * badly to the fallback needs a way to turn it off without a rebuild.
+ *
+ * Read once at module load: this is a property of the process, not of a bridge,
+ * and re-reading it would imply it can change under a running live view.
+ */
+const SCROLL_FALLBACK_DISABLED = process.env.SIDEBROWSER_SCROLL_MODE === '0'
+
+/**
  * Largest frame edge the bridge will ask for, in device pixels.
  *
  * A safety net for a nonsensical panel, not a cost control. It sits far above
@@ -167,7 +216,23 @@ export interface ScreencastFrame {
    * and the content width only with a reflow that a frame follows anyway.
    */
   viewport?: PageViewportFacts
+  /**
+   * How this frame was produced.
+   *
+   * Two paths produce frames and only one of them is trustworthy during a scroll
+   * gesture: a screencast presents whatever the compositor last presented, which
+   * can be a partially rasterised surface, while a capture makes Chrome produce a
+   * frame. Saying which one this is costs nothing here and is the only way a
+   * client — or a gate — can tell the fallback actually engaged.
+   *
+   * Absent means `screencast`: every frame had that origin until the fallback
+   * existed, so a reader that does not care needs no change.
+   */
+  source?: ScreencastFrameSource
 }
+
+/** Which of the two paths produced a frame. See {@link ScreencastFrame.source}. */
+export type ScreencastFrameSource = 'screencast' | 'capture'
 
 /** The viewport the client wants the mirrored page to be rendered at. */
 export interface ScreencastViewport {
@@ -221,6 +286,25 @@ interface PixelSize {
 }
 
 /**
+ * The scroll fallback's own state, kept together so it cannot half-exist.
+ *
+ * `inFlight` is what makes the loop serial: a capture that outlives its tick must
+ * skip that tick rather than start a second, because two captures in flight
+ * produce two frames of two different moments and the later one may well be the
+ * older picture.
+ */
+interface ScrollFallback {
+  /** Re-armed by every wheel; firing means the gesture is over. */
+  settle: NodeJS.Timeout | undefined
+  /** Drives the capture loop. */
+  tick: NodeJS.Timeout | undefined
+  /** True while one capture is on the wire. */
+  inFlight: boolean
+  /** Consecutive failures; at {@link SCROLL_CAPTURE_FAILURES} the fallback stands down. */
+  failures: number
+}
+
+/**
  * Runs one CDP screencast on whichever tab is selected, and publishes its frames.
  *
  * Lifecycle is `start()` / `stop()`, bracketed so a Host effect can tear the
@@ -268,6 +352,17 @@ export class ScreencastBridge {
 
   /** Releases the driver's selection subscription while the bridge is running. */
   private disposeSelection: (() => void) | undefined
+
+  /** Releases the driver's scroll subscription while the bridge is running. */
+  private disposeScroll: (() => void) | undefined
+
+  /**
+   * The scroll fallback's state, while a gesture has it running.
+   *
+   * Undefined is the ordinary case: the screencast is what presents frames, and
+   * this exists only for the window in which the screencast is untrustworthy.
+   */
+  private scroll: ScrollFallback | undefined
 
   /** The tab-following timer, while the bridge is running. */
   private timer: NodeJS.Timeout | undefined
@@ -422,6 +517,11 @@ export class ScreencastBridge {
     this.disposeFrames = undefined
     this.disposeSelection?.()
     this.disposeSelection = undefined
+    this.disposeScroll?.()
+    this.disposeScroll = undefined
+    // Before the listeners are cleared, so a capture that is already in flight
+    // cannot publish into a set that is being emptied.
+    this.stopScrollFallback()
     const running = this.target
     this.target = undefined
     this.armedCaps = undefined
@@ -650,10 +750,168 @@ export class ScreencastBridge {
     //
     // Read structurally, because it is an enhancement and not a requirement: a
     // driver that does not offer it keeps working exactly as before, on the poll.
+    // Subscribed before the early return below, and independent of it: the two
+    // enhancements are unrelated, and a driver offering one but not the other
+    // must still get whichever it does offer.
+    this.subscribeToScroll()
     const subscribe = (this.driver as { onSelectionChange?: (listener: (tabId: string | undefined) => void) => () => void }).onSelectionChange
     if (typeof subscribe !== 'function') return
     this.disposeSelection = subscribe.call(this.driver, () => {
       if (this.active) void this.sync()
+    })
+  }
+
+  /**
+   * Follow scroll gestures, so the frames during one come from a capture.
+   *
+   * Read structurally for the same reason the selection subscription above is: a
+   * driver that cannot report scrolls keeps a working live view, it simply keeps
+   * the screencast throughout. That is the old behaviour, not a broken one.
+   */
+  private subscribeToScroll(): void {
+    const subscribe = (this.driver as { onUserScroll?: (listener: () => void) => () => void }).onUserScroll
+    if (typeof subscribe !== 'function') return
+    this.disposeScroll = subscribe.call(this.driver, () => {
+      this.noteScrollActivity()
+    })
+  }
+
+  /**
+   * A scroll gesture reached the page, so stop trusting the screencast for it.
+   *
+   * ## Why a gesture needs a different path at all
+   *
+   * A screencast presents whatever the compositor last presented. While a page
+   * scrolls that can be a partially rasterised surface: a band of the page's own
+   * background where content has not been drawn, or two scroll positions visible
+   * at once. Measured on deepseek.com through this plugin's own route: 22 of 60
+   * frames carried a band of at least 15%, the rate rose with scroll depth from
+   * 0% at the top of the document to 100% at the bottom, and an independent
+   * `Page.captureScreenshot` at the same instant was clean in 6 of 6 comparisons.
+   * A capture makes Chrome produce a frame instead of handing over the last one,
+   * which is why the same moment is correct on that path.
+   *
+   * ## What it costs, and why the trade is worth it
+   *
+   * Measured, one capture is 21.9 ms at the median, so the loop below is bounded
+   * at ~15 fps and serial; the screencast's own ceiling is ~30 fps. The fallback
+   * therefore halves the frame rate for the length of the gesture and nothing
+   * else — and it is only ever the gesture, because a still page needs no frames
+   * at all on either path.
+   *
+   * ## Why the screencast is not stopped
+   *
+   * Stopping and restarting it re-applies the device metrics and, when the ratio
+   * changes, restarts Chrome — losing scroll position and SPA state — and it would
+   * put `Page.stopScreencast`/`startScreencast` in the middle of a gesture the
+   * user is watching. Suppressing its frames costs nothing and leaves no state to
+   * put back.
+   */
+  private noteScrollActivity(): void {
+    // See {@link SCROLL_FALLBACK_DISABLED}: the off switch exists for the gate's
+    // control and for a user whose browser dislikes the fallback.
+    if (SCROLL_FALLBACK_DISABLED) return
+    // Without a running screencast this bridge is not what presents frames, so
+    // there is nothing to fall back from and a capture would be a second opinion
+    // racing whoever actually owns the live view.
+    if (!this.active || this.target === undefined) return
+    const fallback = this.scroll ?? this.beginScrollFallback()
+    // Re-armed by every wheel, so it fires only once the gesture is really over.
+    if (fallback.settle !== undefined) clearTimeout(fallback.settle)
+    fallback.settle = setTimeout(() => {
+      this.stopScrollFallback()
+    }, SCROLL_SETTLE_MS)
+    // The Host must not be held open by a live view during shutdown.
+    fallback.settle.unref?.()
+  }
+
+  /**
+   * Start the capture loop, and the suppression that goes with it.
+   *
+   * Deliberately does NOT capture immediately: the wheel that raised this has only
+   * just been dispatched, so a capture now would usually race the page's own
+   * repaint and publish a picture of the moment before the scroll.
+   * @returns the fallback's state, for the caller to arm its settle timer on.
+   */
+  private beginScrollFallback(): ScrollFallback {
+    const fallback: ScrollFallback = { settle: undefined, tick: undefined, inFlight: false, failures: 0 }
+    this.scroll = fallback
+    fallback.tick = setInterval(() => {
+      void this.captureFrame()
+    }, SCROLL_CAPTURE_INTERVAL_MS)
+    fallback.tick.unref?.()
+    return fallback
+  }
+
+  /**
+   * Stop the capture loop and let the screencast present frames again.
+   *
+   * Synchronous and idempotent, because every path that ends the gesture ends up
+   * here: the settle timer, `stop()`, and a run of failed captures. A capture
+   * still on the wire is not awaited — it checks on its return that it is still
+   * the fallback it started under, and drops the frame if it is not.
+   */
+  private stopScrollFallback(): void {
+    const fallback = this.scroll
+    if (fallback === undefined) return
+    this.scroll = undefined
+    if (fallback.settle !== undefined) clearTimeout(fallback.settle)
+    if (fallback.tick !== undefined) clearInterval(fallback.tick)
+  }
+
+  /**
+   * Take one frame from a capture, and publish it.
+   *
+   * Serial by construction: a capture that outlives its tick makes that tick a
+   * no-op rather than starting a second. Two captures in flight would produce two
+   * frames of two different moments, and the one that resolved second is not
+   * necessarily the newer picture.
+   */
+  private async captureFrame(): Promise<void> {
+    const fallback = this.scroll
+    const tabId = this.target?.tabId
+    if (fallback === undefined || tabId === undefined || fallback.inFlight) return
+    fallback.inFlight = true
+    try {
+      const data = await this.driver.captureFrame({ quality: this.quality }, tabId)
+      // The fallback may have stood down, the tab may have moved, the bridge may
+      // have stopped: all three mean this frame belongs to a picture that is no
+      // longer being shown, and publishing it would put an older moment back on
+      // the screen after the newer one had already arrived.
+      if (this.scroll !== fallback || this.target?.tabId !== tabId) return
+      fallback.failures = 0
+      // The size comes from the frames around it rather than from a new
+      // measurement, so a captured frame is the same size as the screencast
+      // frames on either side of it and the picture cannot jump at the moment a
+      // gesture starts. Measured: the two paths agree exactly at 804x900.
+      this.publishCaptured(data, tabId)
+    } catch (error) {
+      // Counted rather than reported per attempt: a browser that has gone away
+      // fails every time, and the count is what stops the asking.
+      fallback.failures += 1
+      if (fallback.failures >= SCROLL_CAPTURE_FAILURES) {
+        this.report(error)
+        this.stopScrollFallback()
+      }
+    } finally {
+      fallback.inFlight = false
+    }
+  }
+
+  /**
+   * Publish one captured frame.
+   * @param data - base64 JPEG, straight from the driver.
+   * @param tabId - the tab it is a picture of.
+   */
+  private publishCaptured(data: string, tabId: string): void {
+    const size = this.fallbackSize(tabId)
+    this.publishFrame({
+      data,
+      width: size.width,
+      height: size.height,
+      tabId,
+      ...(this.viewportFacts === undefined ? {} : { viewport: this.viewportFacts }),
+      source: 'capture',
     })
   }
 
@@ -1075,6 +1333,19 @@ export class ScreencastBridge {
    * @param tabId - the tab it came from.
    */
   private publish(event: ScreencastFrameEvent, tabId: string): void {
+    // Dropped, not forwarded, while a scroll gesture is running.
+    //
+    // A screencast presents whatever the compositor last presented, and mid-scroll
+    // that can be a partially rasterised surface — which is the whole reason the
+    // fallback exists. The captures being produced instead are frames of the same
+    // moments that Chrome actually finished, so these are simply not sent: the
+    // client keeps the last good picture it holds rather than receiving a band of
+    // background painted over the page.
+    //
+    // The size cache is deliberately not updated from here either: a captured
+    // frame is published at the size of the frames around it, and letting a
+    // suppressed screencast frame rewrite that would give a gesture two sizes.
+    if (this.scroll !== undefined) return
     const size = this.frameSize(event, tabId)
     this.lastSizes.set(tabId, size)
     const frame: ScreencastFrame = {
@@ -1087,6 +1358,18 @@ export class ScreencastBridge {
       // on a resize or a reflow rather than on a repaint.
       ...(this.viewportFacts === undefined ? {} : { viewport: this.viewportFacts }),
     }
+    this.publishFrame(frame)
+  }
+
+  /**
+   * Hand one frame to every listener, isolating a listener that throws.
+   *
+   * Shared by both sources, because "who receives a frame and what happens when
+   * one of them fails" is a property of the bridge rather than of the path the
+   * frame arrived by.
+   * @param frame - the frame to deliver.
+   */
+  private publishFrame(frame: ScreencastFrame): void {
     for (const listener of [...this.listeners]) {
       try {
         listener(frame)
@@ -1125,6 +1408,20 @@ export class ScreencastBridge {
     if (typeof deviceWidth === 'number' && deviceWidth > 0 && typeof deviceHeight === 'number' && deviceHeight > 0) {
       return { width: Math.round(deviceWidth * scale), height: Math.round(deviceHeight * scale) }
     }
+    return this.fallbackSize(tabId)
+  }
+
+  /**
+   * The size to publish a frame with when Chrome reported none of its own.
+   *
+   * Also what a captured frame is published at, and there the first entry does
+   * the work: the last screencast frame of this tab is the picture the fallback
+   * is replacing, so matching it is what keeps a gesture from changing the
+   * picture's size at the very moment it starts.
+   * @param tabId - the tab the frame belongs to.
+   * @returns the size to publish, in device pixels.
+   */
+  private fallbackSize(tabId: string): PixelSize {
     const previous = this.lastSizes.get(tabId)
     if (previous !== undefined) return previous
     const wanted = this.deviceFrameSize()
