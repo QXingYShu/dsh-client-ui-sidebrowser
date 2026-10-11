@@ -20,6 +20,8 @@
 | A capture reusing the compositor's surface is what produces the band | **Measured, then fixed: 7 of 8 frames banded with it off, 0 of 8 with it on** |
 | ...which means no frame rate has to be given up | **Measured: same cost, and a lower median than the banded path** |
 | Degenerate whole-frame pictures are held rather than shown | **Implemented with three guards; catches the flat class only** |
+| `Page.startScreencast` was re-issued over a running stream, twice a second, forever | **Measured and fixed: 40 starts per 20 s down to 3.** Whether it is the cause of the reported flicker is **not** proven |
+| The poll transport never receives the page's geometry | **Found, not fixed.** `api.ts`'s `readGeometry` reads fields off an object built without them, so `contentWidth` never arrives and the "widen a page that overflows" feature is dead on the desktop shell's transport |
 | "The wheel scrolled the shell's conversation column" | **Contradicted.** Was in the code as a comment; the user's screenshots have been measured and the panel's own chrome never moved |
 
 **Still open:** no human has watched the fix on a real site, and the tail of the
@@ -166,7 +168,51 @@ either, the frame is shown anyway.
 **Its reach is worth stating plainly:** it catches whole-frame degeneracy only, and
 the band was never that shape. It is a net for the flat class, not part of this fix.
 
-### 3.4 A shipped defect this fixed on the way
+### 3.4 A screencast is stopped before another is started (the flicker with no input)
+
+Reported after the band was fixed: the page "flickers between two states with no
+operation at all". Chasing it found a defect that had been running the whole time.
+
+Chrome answers `-32000 Screencast is already active` to a second stream on one
+session, and nothing stopped the plugin from asking for one. Measured on
+cn.bing.com with the panel at the user's size (536x757 CSS at ratio 1.5):
+
+| | |
+|---|---|
+| `startScreencast` calls | **17 in 9 s (1.89/s)**, 16 of them rejected with -32000 |
+| the one that succeeded | caps 536x757 - the CSS size, from before the ratio is known |
+| every one after it | caps 804x1136 - the device size, and rejected |
+
+The failing call is the one that would have recorded the stream as running, so the
+bridge's bookkeeping stayed empty, it concluded it had no stream, and it tried
+again on the next 500 ms tick. Forever. Each attempt disturbs the encoder that is
+already running and makes Chrome emit a fresh frame of whatever the compositor
+holds at that instant — which on a page that is still painting is a half-drawn
+picture. That is the same failure mode the capture path was fixed for in §3.2,
+arriving from the other side.
+
+`startScreencast` now stops a stream it already has on that tab before starting the
+next, so the method means "make this the stream that is running" rather than "open
+one". After the fix: **3 starts in 20 s** where there had been 40. Two tests pin it,
+one of them that the stop is scoped to the tab being started.
+
+**The gap that let this ship, which is the part worth copying:** the bridge already
+had a test named *"does not restart while the selection is unchanged"*, and it
+passes — because the fake driver's `startScreencast` never fails. A driver-level
+rejection was invisible to every test in the suite. A fake that cannot say no
+cannot catch a caller that cannot handle no.
+
+**A retraction, kept rather than deleted.** The first attempt to prove this was the
+user's flicker measured the panel alternating between two frame contents 36 times
+in 20 s, which looked exactly like the reported symptom. It was not: the two frames
+were the search box **with and without its blinking caret** — a page animation,
+about 1.9 Hz, against a 2 Hz restart rate, which is why the numbers looked like a
+match. The measurement was real and the interpretation was wrong, and the two are
+easy to confuse when a symptom is "the picture changes". The distinction that
+matters is **"the picture changed" versus "the picture is wrong"**, and only the
+second is a defect.
+
+### 3.5 A shipped defect this fixed on the way
 
 `captureScreenshot` (the `browser_screenshot` tool, and the polled fallback) built
 a viewport-sized clip at `0,0`, which on a scrolled page names a region outside the
@@ -215,6 +261,13 @@ there is no `visualViewport.pageX`, only `pageLeft`.
 
 ## 6. What is NOT verified
 
+- **The user's flicker is not identified.** The `-32000` storm in §3.4 is fixed and
+  is a plausible cause — every failed attempt forced a frame — but the reproduction
+  attempt failed (§3.4's retraction) and no one has watched a real site since. The
+  next measurement that would settle it is the one the panel cannot currently
+  report: whether the two states differ in the frame's own pixel size, in the
+  picture's content at one size, or in the panel's own box. The diagnostics line
+  prints the frame size; a screenshot of it in each state would separate those three.
 - **No human has watched this on a real site.** The gate's page is local and its
   browser is headless, so the scrollbar behaviour and the compositor differ from a
   windowed one. The bug was reported on real sites in a real window.
@@ -233,13 +286,22 @@ there is no `visualViewport.pageX`, only `pageLeft`.
 1. **`GET /live/frame?w=&h=` changes the shared page's emulated viewport with no
    restore path.** Any caller — including a probe — can resize the page the user is
    looking at. Measured: `900x1200` sets the page's `innerHeight` to 1200.
-2. **The poll transport may never receive the layout geometry headers.**
-   `readGeometry()` reads `layoutWidth`/`layoutHeight`/`contentWidth` off an object
-   that only ever holds `{kind, meta, data}`, while those values travel in response
-   headers that `readLiveMeta()` does not read. If that is right, the "widen the page
-   when it overflows" logic does not engage on the poll transport — which is the
-   transport the desktop shell uses. Not confirmed on the wire yet; the way to
-   confirm is a response with those headers and a unit test that feeds it.
+2. **The poll transport never receives the page's geometry — CONFIRMED, still open.**
+   `api.ts` line 580 builds the frame response as
+   `{ kind:'frame', meta, data, ...readGeometry({ kind:'frame', meta, data }) }`, and
+   `readGeometry` reads `layoutWidth`/`layoutHeight`/`contentWidth` **off the object
+   it was just handed**, which never carries them: the Host puts them in HTTP
+   response headers, and `readLiveMeta` reads only `x-dsh-frame-id`, `x-dsh-url`,
+   `x-dsh-title`, `x-dsh-viewport` and `x-dsh-frame-source`. So `readGeometry`
+   returns `{}` on every frame, and two features are dead on the transport the
+   desktop shell uses: the widening of a page whose content overflows, and click
+   mapping by layout width. The socket transport is fine — it carries them in a
+   `{t:'viewport'}` message that `pickGeometry` does read.
+
+   **Deliberately not fixed here.** Making the geometry arrive would switch on a
+   layout-changing feature for the first time on that transport, and the widen/relax
+   decision has never been exercised end to end — no gate loads the real client.
+   That needs its own measurement rather than a blind fix.
 3. **The panel's own report is refused.** The diagnostics line reads
    `REPORT report refused`, which is `panel.tsx` writing `ok === false` from
    `reportClient`; the 403 wording in `api.ts` says the host refused a cross-site
