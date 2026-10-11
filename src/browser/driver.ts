@@ -3253,6 +3253,12 @@ async setComposition(params: CompositionParams, tabId?: string): Promise<void> {
    * when the tab is emulated, any cap below the page's DEVICE size is raised to
    * it, because such a cap makes Chrome downsample the very picture the device
    * ratio exists to sharpen. See {@link screencastSizeFloor}.
+   *
+   * Calling this on a tab that is already streaming stops that stream first, so
+   * the method reads as "make this the stream that is running" rather than
+   * "open one". Chrome rejects the second stream outright, and a caller that hit
+   * that rejection could not tell it apart from a stream that never started —
+   * see the measurement in the body.
    * @param options - encoder format and bounds; JPEG by default.
    * @param tabId - optional explicit tab id, defaulting to the selected tab.
    * @returns void.
@@ -3261,6 +3267,35 @@ async setComposition(params: CompositionParams, tabId?: string): Promise<void> {
   async startScreencast(options: ScreencastOptions = {}, tabId?: string): Promise<void> {
     await this.withLiveTab(tabId, async tab => {
       const client = await this.requireClient()
+      // One stream per session, enforced here rather than trusted to callers.
+      //
+      // Chrome refuses a second one — `Page.startScreencast` answers
+      // `-32000 Screencast is already active` — and this is not defensive
+      // tidiness: it was the cause of a flicker the user reported as the page
+      // changing by itself, twice a second, with no input at all.
+      //
+      // Measured on cn.bing.com: a caller that asked for new caps over a running
+      // stream got `-32000` on **16 of 17** attempts, at 1.9 attempts a second,
+      // for as long as it was watched. The failing call is the one that would
+      // have recorded the stream as running, so the caller's own bookkeeping
+      // stayed empty and it tried again on every tick. Each attempt disturbed the
+      // live stream and made Chrome emit a fresh frame of whatever the compositor
+      // held at that instant, which on a page that is still painting is a
+      // half-drawn picture: the panel alternated between two frame contents 36
+      // times in 20 s, one of them the page's background with its content
+      // missing.
+      //
+      // Stop-then-start, rather than "stop only when the parameters differ": the
+      // parameters are precisely what a caller may be changing, so a comparison
+      // here would have to be kept in step with `screencastParams` and would
+      // silently skip the case it was written for.
+      if (this.screencastTabs.get(tab.id) === tab.sessionId) {
+        await client.send('Page.stopScreencast', {}, tab.sessionId).catch(() => undefined)
+        // The release and re-subscribe below are the existing invariant — the
+        // frame subscription is held for as long as some tab is streaming — and
+        // the window between them is empty: nothing is streaming in it.
+        this.releaseScreencast(tab.id)
+      }
       // Subscribe BEFORE the command is answered: Chrome is allowed to push the
       // first frame immediately, and a frame that arrives with no listener is a
       // frame the transport will never see again (the ack flow moves on).

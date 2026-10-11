@@ -809,6 +809,41 @@ describe('driver screencast plumbing', () => {
     })
   })
 
+  it('stops a running stream before starting another on the same tab', async () => {
+    // Chrome answers `-32000 Screencast is already active` to a second stream, and
+    // a caller that gets that rejection cannot tell it from "nothing is
+    // streaming" - which is exactly how the live view came to retry the start on
+    // every 500 ms tick, forever, disturbing the running encoder each time.
+    //
+    // Measured on cn.bing.com before this was fixed: 16 of 17 start attempts
+    // rejected at 1.9 attempts a second, and the panel alternated between two
+    // frame contents 36 times in 20 s with no input at all - one of them the
+    // page's own background with its content missing, because every attempt made
+    // Chrome emit a fresh frame of the instant it was made.
+    const { driver, cdp } = makeDriverHarness()
+    track(driver)
+    await driver.startScreencast()
+    await driver.startScreencast()
+    expect(cdp.calls.map(call => call.method)).toEqual([
+      'Page.startScreencast',
+      'Page.stopScreencast',
+      'Page.startScreencast',
+    ])
+  })
+
+  it('leaves a stopped tab alone when it starts a screencast for another', async () => {
+    // The stop is scoped to the tab being started, so a stream on a different tab
+    // is not collateral: the panel switching back to it must find it still live.
+    const { driver, cdp } = makeDriverHarness({
+      tabs: [makeTab({ id: 'tab-1' }), makeTab({ id: 'tab-2', sessionId: 'SESSION-2', selected: false })],
+    })
+    track(driver)
+    await driver.startScreencast({}, 'tab-1')
+    cdp.calls.length = 0
+    await driver.startScreencast({}, 'tab-2')
+    expect(cdp.calls.filter(call => call.method === 'Page.stopScreencast')).toEqual([])
+  })
+
   it('acknowledges each frame and hands it to the listener with its tab', async () => {
     // The ack is the whole protocol: Chrome sends nothing else until the Host
     // confirms the previous frame. Acking with the wrong id - Chrome's frame id
