@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>page issues gate</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 24px; }
+  button { display: block; margin: 6px 0; padding: 6px 10px; }
+  #after { color: #0a0; }
+  #report { position: fixed; bottom: 0; right: 0; opacity: 0.01; font-size: 1px; }
+</style>
+</head>
+<body>
+<h1>page issues gate</h1>
+<p id="after">idle</p>
+
+<button id="do-500">a request that fails with 412</button>
+<button id="do-net">a request that never connects</button>
+<button id="do-console">a console error</button>
+<button id="do-alert">an alert</button>
+<button id="do-later">a failure 300ms later</button>
+<button id="bench">do nothing</button>
+
+<!--
+  The failure the B站 upload produced: an HTTP status with a JSON body that says
+  what actually went wrong. Nothing on the page shows it, which is the whole
+  reason pageIssues exists.
+-->
+<script>
+  const after = document.getElementById('after')
+  const say = text => { after.textContent = text }
+
+  const fail = () => fetch('/api/fail', { method: 'POST', body: 'x=1' })
+    .then(response => response.text())
+    .then(() => say('412 arrived'))
+    .catch(() => say('412 threw'))
+
+  document.getElementById('do-500').addEventListener('click', () => { void fail() })
+
+  // A closed port rejects the connection, so there is no status code at all.
+  // This is the only shape of failure that a status-code rule cannot see.
+  document.getElementById('do-net').addEventListener('click', () => {
+    fetch('http://127.0.0.1:9/nothing-here').then(() => say('net arrived')).catch(() => say('net refused'))
+  })
+
+  document.getElementById('do-console').addEventListener('click', () => {
+    console.error('[gate] console says no')
+    say('logged')
+  })
+
+  document.getElementById('do-alert').addEventListener('click', () => {
+    alert('gate dialog')
+    // Only reachable once the dialog is gone: an unanswered dialog freezes the
+    // renderer here for good.
+    say('dialog dismissed')
+  })
+
+  document.getElementById('do-later').addEventListener('click', () => {
+    setTimeout(() => {
+      console.error('[gate] later console')
+      void fetch('/api/fail?late=1', { method: 'POST' })
+    }, 300)
+  })
+
+  const seen = []
+  document.getElementById('bench').addEventListener('click', () => { seen.push('bench') })
+
+  // The evidence layer: what the page itself says happened.
+  setInterval(() => {
+    document.getElementById('report')?.remove()
+    const pre = document.createElement('pre')
+    pre.id = 'report'
+    pre.textContent = JSON.stringify({ after: after.textContent, bench: seen.length })
+    document.body.appendChild(pre)
+  }, 100)
+</script>
+</body>
+</html>

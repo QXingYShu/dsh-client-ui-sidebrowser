@@ -30,3 +30,12 @@ INSTALL-LOCAL.md
 .probe/
 .probe-client/
 .probe-spec/
+
+# The same goes for the dot-prefixed one-off probes kept beside the verifiers in
+# scripts/ (`.lead-*`, `.probe-*`): each was written against one machine's build
+# and one specific symptom, and none of them is part of the shipped plugin. The
+# non-dotted `scripts/verify-*.mjs` files ARE shipped and stay tracked.
+scripts/.*
+
+# Built release tarballs (`pnpm pack` output).
+release/

@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>act-actions</title>
+<style>
+  /*
+   * One document, two layouts, because the two halves of the act vocabulary want
+   * opposite things from the page.
+   *
+   * Default: everything the pointer actions touch fits inside one viewport and the
+   * document cannot scroll. That is deliberate. click and drag resolve a selector to
+   * coordinates through scrollIntoView, so on a scrollable page the first endpoint of
+   * a drag can move the page and leave the second endpoint measured against a
+   * different scroll offset. Pinning the document makes every gesture land on the
+   * element the assertion names.
+   *
+   * ?tall=1: a 2600px document with a target near the bottom, which is the only shape
+   * that can tell scrolling from not scrolling.
+   */
+  html, body { margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
+  html.tall, html.tall body { height: auto; overflow: visible; }
+  html.tall body { height: 2600px; }
+  body { font: 13px/1.3 system-ui, Arial, sans-serif; position: relative; }
+  .box { position: absolute; box-sizing: border-box; border: 1px solid #7a7a7a; border-radius: 3px;
+         background: #e8eefc; display: flex; align-items: center; justify-content: center;
+         font-size: 12px; user-select: none; cursor: pointer; }
+  .field { position: absolute; box-sizing: border-box; padding: 2px 4px; font: 13px system-ui, Arial, sans-serif; }
+  #rich { border: 1px solid #7a7a7a; background: #fff; }
+  label { position: absolute; font-size: 12px; }
+  #late { position: absolute; left: 240px; top: 372px; width: 230px; height: 44px; color: #070; font-size: 12px; }
+
+  /*
+   * The evidence channel. It is a fixed, full-viewport, near-invisible layer with
+   * pointer-events off, so it never takes a click or a hover away from a target, and
+   * it is never clipped by the body overflow rule above. It is read back with
+   * browser_read selector:"#report", which is the only window the gate has onto the
+   * page state.
+   */
+  #report { position: fixed; left: 0; top: 0; width: max-content; min-width: 100%;
+            margin: 0; padding: 0; opacity: 0.02; pointer-events: none;
+            white-space: pre;
+            font: 10px/1.2 ui-monospace, Consolas, monospace; color: #111; }
+  #far { position: absolute; left: 40px; top: 2300px; width: 160px; height: 60px;
+         background: #ffeeaa; border: 1px solid #997700; display: none; }
+  html.tall #far { display: block; }
+</style>
+</head>
+<body>
+
+<!-- pointer targets: hover, click, double click, right click -->
+<div id="hover" class="box" style="left:16px;top:16px;width:96px;height:64px">hover me</div>
+<div id="btn" class="box" style="left:128px;top:16px;width:96px;height:64px">click me</div>
+<div id="dbl" class="box" style="left:240px;top:16px;width:96px;height:64px">double click</div>
+<div id="ctx" class="box" style="left:352px;top:16px;width:96px;height:64px">right click</div>
+
+<!-- drag endpoints, both inside the pinned viewport -->
+<div id="src" class="box" style="left:16px;top:96px;width:80px;height:72px">drag source</div>
+<div id="dst" class="box" style="left:200px;top:96px;width:96px;height:80px">drop here</div>
+
+<!-- text entry: focus must not click, clear must empty, type must insert -->
+<input id="name" class="field" type="text" placeholder="name" style="left:340px;top:96px;width:120px">
+<input id="prefilled" class="field" type="text" value="typed by a human" style="left:340px;top:128px;width:120px">
+<textarea id="note" class="field" style="left:340px;top:160px;width:120px;height:56px">note text</textarea>
+<div id="rich" class="field" contenteditable="true" style="left:340px;top:228px;width:120px;height:56px">rich text</div>
+
+<!-- selection -->
+<select id="pick" class="field" style="left:16px;top:184px;width:150px">
+  <option value="a">Alpha</option>
+  <option value="b">Beta</option>
+  <option value="x">Xylophone</option>
+</select>
+<select id="multi" class="field" multiple style="left:180px;top:184px;width:140px;height:78px">
+  <option value="m1">One</option>
+  <option value="m2">Two</option>
+  <option value="m3">Three</option>
+</select>
+
+<!-- checkable -->
+<input id="agree" class="field" type="checkbox" style="left:16px;top:300px">
+<label for="agree" style="left:38px;top:302px">agree</label>
+<input id="r1" class="field" type="radio" name="r" style="left:16px;top:330px">
+<label for="r1" style="left:38px;top:332px">one</label>
+<input id="r2" class="field" type="radio" name="r" style="left:16px;top:360px">
+<label for="r2" style="left:38px;top:362px">two</label>
+
+<!-- upload -->
+<input id="file" class="field" type="file" multiple style="left:200px;top:300px;width:300px">
+
+<div id="late"></div>
+<!-- created by script 700ms after a click on #btn, so a wait for a *selector*
+     has something that genuinely does not exist yet; an element that merely
+     sat in the DOM the whole time cannot tell a poll from a no-op. -->
+
+<!-- scroll target, only laid out in the tall document -->
+<div id="far" class="box">far target</div>
+
+<!-- the machine-readable evidence every assertion reads -->
+<pre id="report"></pre>
+
+<script>
+(function () {
+  var TALL = /[?&]tall=1(?:&|$)/.test(location.search)
+  if (TALL) document.documentElement.className = "tall"
+
+  var counts = {}
+  var keys = []
+  var downs = []
+  var ups = []
+  var clicks = []
+  var doubleClicks = []
+  var menus = []
+  var files = []
+  var moves = 0
+  var dragMoves = 0
+  var late = false
+
+  function byId(id) { return document.getElementById(id) }
+
+  function nameOf(el) {
+    if (!el) return ""
+    if (el.id) return el.id
+    return String(el.tagName || "").toLowerCase()
+  }
+
+  function at(x, y) { return nameOf(document.elementFromPoint(x, y)) }
+
+  function bump(kind, el) {
+    var key = kind + ":" + nameOf(el)
+    counts[key] = (counts[key] || 0) + 1
+    render()
+  }
+
+  function valueOf(id) {
+    var el = byId(id)
+    if (!el) return null
+    return typeof el.value === "string" ? el.value : null
+  }
+
+  function boxOf(id) {
+    var el = byId(id)
+    if (!el) return null
+    var r = el.getBoundingClientRect()
+    return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+  }
+
+  function render() {
+    var multi = byId("multi")
+    var state = {
+      sy: Math.round(window.scrollY),
+      ih: window.innerHeight,
+      iw: window.innerWidth,
+      a: nameOf(document.activeElement),
+      c: counts,
+      k: keys.slice(-4),
+      d: downs.slice(-2),
+      u: ups.slice(-2),
+      cl: clicks.slice(-3),
+      dc: doubleClicks.slice(-3),
+      cm: menus.slice(-3),
+      f: files,
+      m: moves,
+      dm: dragMoves,
+      late: late,
+      created: byId("created") !== null,
+      far: boxOf("far"),
+      b: {
+        hover: boxOf("hover"), btn: boxOf("btn"), dbl: boxOf("dbl"), ctx: boxOf("ctx"),
+        src: boxOf("src"), dst: boxOf("dst"), file: boxOf("file")
+      },
+      v: {
+        name: valueOf("name"),
+        prefilled: valueOf("prefilled"),
+        note: valueOf("note"),
+        rich: byId("rich") ? byId("rich").textContent : null,
+        pick: valueOf("pick"),
+        multi: multi ? Array.prototype.map.call(multi.selectedOptions, function (o) { return o.value }) : null,
+        agree: byId("agree") ? byId("agree").checked : null,
+        r1: byId("r1") ? byId("r1").checked : null,
+        r2: byId("r2") ? byId("r2").checked : null
+      }
+    }
+    byId("report").textContent = JSON.stringify(state)
+  }
+
+  document.addEventListener("mouseover", function (e) { bump("mouseover", e.target) }, true)
+  // The click counter says "a click happened"; `detail` says how many clicks the
+  // browser thought it was, which is the only way to see that a double click was
+  // delivered as a click count of 2 rather than as two separate single clicks.
+  document.addEventListener("click", function (e) {
+    clicks.push({ on: nameOf(e.target), detail: e.detail })
+    bump("click", e.target)
+  }, true)
+  document.addEventListener("dblclick", function (e) {
+    doubleClicks.push({ on: nameOf(e.target), detail: e.detail })
+    bump("dblclick", e.target)
+  }, true)
+  // A context menu that names the button proves the press carried button 2.
+  document.addEventListener("contextmenu", function (e) {
+    menus.push({ on: nameOf(e.target), button: e.button })
+    bump("contextmenu", e.target)
+  }, true)
+  document.addEventListener("keydown", function (e) {
+    keys.push({
+      key: e.key,
+      ctrl: e.ctrlKey === true,
+      shift: e.shiftKey === true,
+      alt: e.altKey === true,
+      meta: e.metaKey === true
+    })
+    render()
+  }, true)
+  // `bs` is the buttons mask during the event: 1 while a drag holds the left
+  // button down, 0 once it is released. It is how a drag is told apart from a
+  // press and a release that happened to land on the same two elements.
+  document.addEventListener("mousedown", function (e) {
+    downs.push({ on: at(e.clientX, e.clientY), button: e.button, bs: e.buttons })
+    render()
+  }, true)
+  document.addEventListener("mouseup", function (e) {
+    ups.push({ on: at(e.clientX, e.clientY), button: e.button, bs: e.buttons })
+    render()
+  }, true)
+  document.addEventListener("mousemove", function (e) {
+    moves += 1
+    if (e.buttons === 1) dragMoves += 1
+    render()
+  }, true)
+  document.addEventListener("change", function (e) {
+    var el = e.target
+    if (el && el.id === "file") {
+      files = []
+      for (var i = 0; i < el.files.length; i += 1) files.push(el.files[i].name)
+    }
+    bump("change", el)
+  }, true)
+  // Counted, not merely re-rendered: clearing a prefilled field by assigning
+  // .value="" is silent, so an `input` counter is the only page-visible proof
+  // that `clear` emptied the field the way a user would instead of writing the
+  // property behind the back of the page script.
+  document.addEventListener("input", function (e) { bump("input", e.target) }, true)
+  document.addEventListener("focusin", function () { render() }, true)
+  document.addEventListener("focusout", function () { render() }, true)
+  document.addEventListener("submit", function (e) { e.preventDefault() }, true)
+  window.addEventListener("scroll", render)
+  window.addEventListener("resize", render)
+
+  // A marker that only appears after a delay, so a wait that returns immediately
+  // (or never polls) cannot look like a wait that observed it.
+  byId("btn").addEventListener("click", function () {
+    setTimeout(function () {
+      late = true
+      byId("late").textContent = "late marker appear"
+      render()
+    }, 400)
+    // Deliberately later than the text marker, and an element that did not exist
+    // before: the two delays also show that both waits observed the page rather
+    // than returning as soon as they were called.
+    setTimeout(function () {
+      var created = document.createElement("div")
+      created.id = "created"
+      created.textContent = "created marker"
+      created.style.cssText = "position:absolute;left:240px;top:424px;width:180px;height:32px"
+      document.body.appendChild(created)
+      render()
+    }, 700)
+  })
+
+  render()
+}())
+</script>
+</body>
+</html>
