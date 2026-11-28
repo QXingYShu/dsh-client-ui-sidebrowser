@@ -193,7 +193,7 @@ interface DriverInternals {
 
 /** A seeded tab row, as `BrowserDriver` stores it. */
 function tab(id: string, targetId: string, sessionId: string, url: string, selected: boolean): BrowserTabInfo {
-  return { id, targetId, sessionId, url, title: url, selected }
+  return { id, name: id, targetId, sessionId, url, title: url, selected }
 }
 
 /** Options for {@link makeDriver}. */

@@ -430,6 +430,55 @@ describe('SideBrowserApi.liveFrame', () => {
     expect(result.value.meta.frameId).toBe(10)
   })
 
+  it('takes the page geometry off the response headers, where the Host puts it', async () => {
+    // The Host reports the real layout viewport in headers because the response
+    // body is the JPEG and nothing else. Reading these off the object being
+    // assembled here returned nothing on every frame, which left the widen
+    // decision and layout-width click mapping dead on this transport.
+    const packet = frameBytes(360, 720)
+    stubFetch(200, packet, {
+      'x-dsh-frame-id': '11',
+      'x-dsh-layout-width': '526',
+      'x-dsh-layout-height': '816',
+      'x-dsh-content-width': '964',
+    })
+    const result = await new SideBrowserApi().liveFrame({ waitMs: 1000, width: 542, height: 816, dpr: 2 })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.value.kind !== 'frame') return
+    // The frame is innerWidth including the scrollbar; the layout width is the
+    // one a click can be mapped against.
+    expect(result.value.layoutWidth).toBe(526)
+    expect(result.value.layoutHeight).toBe(816)
+    expect(result.value.contentWidth).toBe(964)
+    expect(result.value.meta.frameId).toBe(11)
+  })
+
+  it('leaves the geometry absent rather than zero when the page fits', async () => {
+    // An unreported content width means the page fits, which is a different
+    // statement from "the content is zero wide" — a consumer that widened on a
+    // zero would narrow the panel to nothing.
+    stubFetch(200, frameBytes(360, 720), { 'x-dsh-layout-width': '526', 'x-dsh-layout-height': '816' })
+    const result = await new SideBrowserApi().liveFrame()
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.value.kind !== 'frame') return
+    expect(result.value.layoutWidth).toBe(526)
+    expect(result.value.contentWidth).toBeUndefined()
+  })
+
+  it('ignores geometry headers that are absent or nonsense', async () => {
+    stubFetch(200, frameBytes(360, 720), {
+      'x-dsh-layout-width': '0',
+      'x-dsh-layout-height': 'not a number',
+      'x-dsh-content-width': '-40',
+    })
+    const result = await new SideBrowserApi().liveFrame()
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.value.kind !== 'frame') return
+    expect(result.value.layoutWidth).toBeUndefined()
+    expect(result.value.layoutHeight).toBeUndefined()
+    expect(result.value.contentWidth).toBeUndefined()
+  })
+
   it('treats an empty 200 as idle, and a missing route as a failure', async () => {
     // A 200 with no body is the Host racing a disconnect, not a broken client.
     stubFetch(200, null, {})

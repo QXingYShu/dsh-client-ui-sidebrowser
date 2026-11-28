@@ -129,7 +129,59 @@ export interface Config {
    * carry a full sentence usefully.
    */
   translationEngine?: Volatile<string>
+  /**
+   * How many tabs one conversation may hold at once; 0 means no limit.
+   *
+   * A cap rather than real garbage collection, and the difference matters: this
+   * Host exposes no event that says a conversation has ended, so nothing here
+   * can know when a tab's owner has gone quiet. What it *can* do is bound the
+   * damage a model that forgets to close anything does to the strip, by closing
+   * its own oldest tab every time it opens one past the cap. Only tabs this
+   * conversation owns are ever candidates, so the cap can never reach across
+   * into another conversation's work or into the user's own tabs.
+   *
+   * Eight is the default because it is enough for a research run and few enough
+   * that the strip stays readable. The settings card's default must match.
+   */
+  agentTabCap?: Volatile<number>
+  /**
+   * Directories the model may upload files from, separated by semicolons or
+   * commas. Empty refuses every upload.
+   *
+   * Uploads are the one browser action that turns a page interaction into a
+   * read of the user's disk, and a file chooser is not a place where "the model
+   * asked nicely" is a sufficient permission model — a page can name any path
+   * it likes. The allowlist is the boundary instead: the tool layer resolves
+   * each candidate and refuses anything outside these roots before CDP ever
+   * hears about it.
+   */
+  agentUploadRoots?: Volatile<string>
+  /**
+   * Whether a tab an agent opens is readable by other conversations by default.
+   *
+   * OFF, because the failure mode of the other default is silent: two agents
+   * working at once would each read the other's pages, including whatever the
+   * user was signed into. A conversation that *wants* to collaborate says so per
+   * tab (`shared: true`) or publishes one afterwards with
+   * `browser_tabs {action:"share"}`, so the choice is made deliberately rather
+   * than inherited from a setting nobody remembers changing.
+   */
+  agentTabSharing?: Volatile<boolean>
 }
+
+/**
+ * Where uploads may come from when the user has not said otherwise.
+ *
+ * Empty by default, on every platform. Uploads are the only browser action that
+ * turns a page interaction into a read of the user's disk, so a machine-specific
+ * directory must never silently become a grant: a page that asks for a file gets
+ * a refusal until the user explicitly configures one or more upload roots.
+ *
+ * It is exported because the settings card shows the same value before it has
+ * heard from the Host. Two literals is how the translation-engine default
+ * drifted between the two halves of this plugin once already.
+ */
+export const DEFAULT_AGENT_UPLOAD_ROOTS = ''
 
 /**
  * Read one config field's current value.
@@ -171,6 +223,9 @@ export const Config = z.object({
   shortcuts: z.string().default('').volatile(),
   targetLanguage: z.string().default('zh-Hans').volatile(),
   translationEngine: z.string().default('auto').volatile(),
+  agentTabCap: z.number().min(0).max(20).default(8).volatile(),
+  agentUploadRoots: z.string().default(DEFAULT_AGENT_UPLOAD_ROOTS).volatile(),
+  agentTabSharing: z.boolean().default(false).volatile(),
 })
 
 /** The registry face the agent tools register into. */
@@ -228,10 +283,24 @@ export function resolvePromptRegistry(ctx: Context): PromptSectionRegistry | und
  * The announcement matters more here than for most plugins, because the tools
  * are otherwise invisible — the user opens a page in the sidebar and the model
  * has no reason to suspect it can see it at all.
+ *
+ * The last three sentences are the ones this announcement exists for now. Every
+ * rule below is enforced in code (see src/host/tab-policy.ts) and, being
+ * enforced, costs the model a whole failed call to discover: a refusal it did
+ * not expect, a tab it cannot see. Saying them here is the difference between a
+ * model that shares and cleans up and one that keeps re-learning the same
+ * boundary. They are stated as instructions rather than as a feature list
+ * because that is the only form the model acts on.
  */
 export const SIDEBROWSER_GUIDANCE = [
   '本机已安装 dsh-sidebrowser 插件（DSH Web GUI 的右侧栏浏览器）：右侧栏可打开 DeepSeek 网页版、Bing、有道词典/必应翻译或任意网址。Host 驱动一个真实的 Chrome（这些站点禁止被 iframe 嵌套，所以无法内嵌），默认以无窗口方式运行，右侧栏直接显示它的实时画面；需要时可调出真实窗口（例如让用户手动登录 DeepSeek），登录态存在独立 profile 目录里，关掉窗口不会掉线。',
-  '另注册 browser_* 代理工具：browser_open 打开网址、browser_read 读取当前页面文字（可带结构清单）、browser_act 执行导航/点击/输入/按键/滚动、browser_tabs 管理标签页、browser_screenshot 截图并返回主机文件路径。',
+  '另注册 browser_* 代理工具：browser_open 打开网址、browser_read 读取当前页面文字（可带结构清单，支持 offset 翻页、fromEnd 读末尾、selector 限定区域、find 找关键词）、browser_act 执行页面动作、browser_tabs 管理标签页、browser_screenshot 截图、browser_window 查看或切换真实 Chrome 窗口。',
+  '标签页有 owner 和 name：browser_open 时请带上一个有意义的 name（如 "deepseek-login"、"bing-results"），之后所有工具的 tabId 参数都可以直接写这个名字；不填时会按网址自动生成，重名会自动加后缀。',
+  'browser_read 才是读页面的正确方式 —— 它返回纯文本，费用远低于截图，也不要为了看内容去调 browser_screenshot。截图只在确实需要像素位置时才用，且可以带 selector 只截某个元素。',
+  'browser_act / browser_read 的返回里如果多出一个 pageIssues 字段，说明页面刚才有失败请求（带 HTTP 状态码和响应体片段）、控制台报错，或有被自动按掉的 alert/confirm——先读它再决定要不要重试，别靠截图猜；页面里像 244001 这种业务错误码是网站自己的限制，和无头浏览器无关。',
+  '遇到登录墙、验证码或安全验证时，不要尝试绕过；用 browser_window {action:"show"} 调出真实 Chrome，明确请用户在该窗口手动完成并告知你完成，再继续。切换窗口会重启 Chrome，标签页会恢复但未提交文字可能丢失，用户正在编辑时先征得同意。',
+  '标签页的归属规则：你只能导航、关闭、改名你自己开的标签页（browser_tabs 的 close-mine 可一次关掉自己全部）；别的会话开的标签页默认私有，既不出现在 browser_tabs list 里，也读不到内容，除非对方用 browser_tabs {action:"share"} 主动公开；用户自己开的标签页你可以读和点，但不要关它，那是用户的东西。',
+  '用完请主动关掉自己的标签页（browser_tabs {action:"close", tabId:"名字"}，或 close-mine），不要留给下一轮；同时开着的标签页有数量上限，超过时会自动关掉你自己最早的那一个。',
   '因此你可以看到并操作用户正在浏览的页面；用户选中对话中的单词或句子时，右侧栏还会出现「AI解释」（走 DeepSeek 网页版会话）与「翻译」入口。',
   '用户提到「打开网页、浏览器、右侧栏、查一下、搜一下、翻译、AI解释」时即可使用本插件。',
 ].join(' ')
@@ -352,7 +421,15 @@ function applyImpl(ctx: Context, config?: Config): void {
     if (disposeTools !== undefined) return
     const registry = resolveToolRegistry(ctx)
     if (registry === undefined) return
-    const disposers = buildSidebrowserTools(driver).map(tool => registry.register(tool))
+    // Every knob is passed as a reader, not as a value: see
+    // {@link SidebrowserToolOptions}. A field the user edits in the settings
+    // card is committed in place by the Host, so a value captured here would
+    // keep enforcing the setting the Host started with.
+    const disposers = buildSidebrowserTools(driver, {
+      tabCap: () => readConfigField(config?.agentTabCap, 8),
+      uploadRoots: () => readConfigField(config?.agentUploadRoots, DEFAULT_AGENT_UPLOAD_ROOTS),
+      shareByDefault: () => readConfigField(config?.agentTabSharing, false),
+    }).map(tool => registry.register(tool))
     disposeTools = () => {
       for (const dispose of disposers.splice(0)) dispose()
     }
@@ -384,6 +461,14 @@ const settingsSnapshot = (): Record<string, unknown> => ({
   userDataDir: readConfigField(config?.userDataDir, ''),
   headless: readConfigField(config?.headless, true),
   captureScale: readConfigField(config?.captureScale, 0.5),
+  // Shipped to the client so the settings card can show what the Host is
+  // actually enforcing. The defaults here must equal the schema's, or a card
+  // that never reached /config would display one number while the tools
+  // enforced another - the exact drift that made the translation engine look
+  // like it ignored the user.
+  agentTabCap: readConfigField(config?.agentTabCap, 8),
+  agentUploadRoots: readConfigField(config?.agentUploadRoots, DEFAULT_AGENT_UPLOAD_ROOTS),
+  agentTabSharing: readConfigField(config?.agentTabSharing, false),
 })
 
   ctx.effect(() => {

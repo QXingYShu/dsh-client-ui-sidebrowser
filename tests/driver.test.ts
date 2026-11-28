@@ -75,6 +75,7 @@ function seedTab(driver: Driver): string {
   }
   internals.tabs.set('tab-1', {
     id: 'tab-1',
+    name: 'example',
     targetId: 'TARGET-1',
     sessionId: 'SESSION-1',
     url: 'https://example.com/',
@@ -782,13 +783,14 @@ describe('capturing one frame of an explicit region', () => {
     expect(captureParams(sendObject).fromSurface).toBe(true)
   })
 
-  it('captures beyond the viewport by default, which is what makes the picture finished', async () => {
-    // This test used to assert the opposite, and the assertion was pinning the
-    // defect. With `captureBeyondViewport` off, Chrome takes the region out of the
-    // surface the compositor already has, and during a scroll that surface can be
-    // partly unrasterised: measured interleaved through one gesture, 7 of 8 frames
-    // carried a band of the page's own background with it off and 0 of 8 with it
-    // on, at the same cost. The clip still decides the picture's size and place.
+  it('captures beyond the viewport when the caller names a clip, which is what makes the picture finished', async () => {
+    // This test used to assert the opposite, and that assertion was pinning the
+    // defect. With `captureBeyondViewport` off, Chrome serves the named region out
+    // of the surface the compositor already has, and during a scroll that surface
+    // is partly unrasterised: measured interleaved through one gesture, 7 of 8
+    // frames carried a white band up to 18.3% of the picture with it off and 0 of 8
+    // with it on, at the same cost. A named clip is exactly the shape that needs
+    // it, and the clip still decides the picture's size and place.
     const { driver, sendObject } = attachedDriver()
     await driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 } })
     expect(captureParams(sendObject).captureBeyondViewport).toBe(true)
@@ -800,6 +802,23 @@ describe('capturing one frame of an explicit region', () => {
     const { driver, sendObject } = attachedDriver()
     await driver.captureFrame({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 }, captureBeyondViewport: false })
     expect(captureParams(sendObject).captureBeyondViewport).toBe(false)
+  })
+
+  it('captures the compositor viewport, with no clip and no reflow, when the caller names no clip', async () => {
+    // The reflow this pins: with no clip there is nothing for beyond-viewport to
+    // fix, and asking for it makes Chrome re-lay-out the page at 1x1 to build the
+    // requested rect. Measured on one gesture, the page's own JS saw `innerWidth
+    // === 1` 1.04-1.09 times per capture with the flag on and 0.00 times with it
+    // off, at the same 804x1136 picture and the same median 32 ms - so a responsive
+    // page stayed deformed through the whole scroll while every frame looked fine.
+    // Reading the layout metrics would be harmless on its own, and the assertion
+    // below pins that nothing reads it, because measuring is how the clip got there.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureFrame({})
+    const params = captureParams(sendObject)
+    expect(params.captureBeyondViewport).toBe(false)
+    expect('clip' in params).toBe(false)
+    expect(sendObject.mock.calls.map(call => call[0])).toEqual(['Page.captureScreenshot'])
   })
 
   it('returns the base64 payload without re-wrapping it', async () => {
@@ -838,23 +857,64 @@ describe('capturing one frame of an explicit region', () => {
     expect(sendObject).not.toHaveBeenCalled()
   })
 
-  it('measures the viewport when the caller names no clip', async () => {
-    // This is the shape the live view's scroll fallback uses: it knows the pixels
-    // it wants but not where the page is scrolled to, and one `Page.getLayoutMetrics`
-    // answers both. The origin is the whole point of measuring.
+  it('measures the viewport when the caller asks for beyond-viewport without a clip', async () => {
+    // Beyond-viewport has no meaning without a region, so a caller that asks for it
+    // and names none gets the region measured for it - the shape this method
+    // shipped with, kept reachable for the same reason the off switch is. A bare
+    // `captureFrame({})` does neither (see the case above): it hands back the
+    // compositor's own viewport, which is what the scroll fallback wants.
     const { driver, sendObject } = attachedDriver()
-    await driver.captureFrame({})
+    await driver.captureFrame({ captureBeyondViewport: true })
     expect(sendObject.mock.calls.map(call => call[0])).toEqual(['Page.getLayoutMetrics', 'Page.captureScreenshot'])
     expect(captureParams(sendObject).clip).toEqual({ x: 0, y: 1200, width: 536, height: 757, scale: 1 })
   })
 
-  it('captures the viewport the page is scrolled to, not the top of the document', async () => {
-    // A shipped defect this shares a fix with: a viewport-sized clip at `0,0` on a
-    // scrolled page is a blank picture, because the region it names lies outside
-    // the document. Measured on this Chrome at scrollY 1200.
+  it('names no region at all for a viewport capture', async () => {
+    // This test used to assert the clip was the scroll offset the page was at when
+    // it was measured, and so it pinned the defect: measuring that offset and then
+    // capturing are two round trips, and a page that scrolls in between leaves the
+    // clip naming a region higher than the compositor holds, so the top of the
+    // picture is a strip with nothing in it. Measured on a page scrolling 90 px
+    // every 70 ms: 3 of 10 captures banded at the top, each exactly one step tall
+    // (rows 0-89, 0-94), against 5.4% blank for a live rect and 24.0% for a stale one.
+    //
+    // With no clip there is nothing to go stale, and Chrome returns the compositor's
+    // own viewport - which is the screen, and the layout size by construction.
     const { driver, sendObject } = attachedDriver()
     await driver.captureScreenshot()
-    expect(captureParams(sendObject).clip).toEqual({ x: 0, y: 1200, width: 536, height: 757, scale: 1 })
+    const params = captureParams(sendObject)
+    expect(params.clip).toBeUndefined()
+    // Nothing to measure, so nothing is asked: one round trip, not two.
+    expect(sendObject.mock.calls.map(call => call[0])).toEqual(['Page.captureScreenshot'])
+  })
+
+  it('downscales a viewport capture without naming a region to do it', async () => {
+    // `clip.scale` was the only way to get a smaller picture, and it is only
+    // reachable by naming a region - which is the thing being removed. So the scale
+    // travels as an argument and is applied to the finished picture instead. The
+    // PNG here is deliberately not decodable: a picture this code cannot shrink is
+    // still a picture, and handing it over at full size beats refusing it.
+    const { driver, sendObject } = attachedDriver('BASE64-JPEG')
+    await expect(driver.captureScreenshot(false, undefined, 0.5)).resolves.toBe('BASE64-JPEG')
+    expect(captureParams(sendObject).clip).toBeUndefined()
+  })
+
+  it('does not ask the compositor to reach past a viewport it already fits', async () => {
+    // The panel flashed between the real page and blank cards, once a second,
+    // with no gesture anywhere. Cause: this capture runs at 1 Hz whether or not
+    // anyone is watching, and `captureBeyondViewport: true` beside a viewport
+    // clip makes Chrome rasterise the document to serve that rect - then the
+    // screencast hands the panel the half-drawn surface it left behind.
+    //
+    // Measured against a real Chrome on an idle page: 16 of 32 delivered frames
+    // were half-rendered with the flag on, 0 of 16 with it off. The picture is
+    // not part of the trade - byte-identical PNGs at every scroll offset and
+    // through a moving wheel (9 of 12 mid-gesture pairs identical, top band
+    // never worse: mean 2.93% vs 3.00%). Clip alone reflows nothing, beyond
+    // alone reflows nothing; only the pair does.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureScreenshot()
+    expect(captureParams(sendObject).captureBeyondViewport).toBe(false)
   })
 
   it('keeps the document origin for a full-page capture', async () => {
@@ -865,11 +925,63 @@ describe('capturing one frame of an explicit region', () => {
     expect(captureParams(sendObject).clip).toEqual({ x: 0, y: 0, width: 536, height: 3200, scale: 1 })
   })
 
+  it('retakes a full-page capture when the page moved while it was being taken', async () => {
+    // A full-page rect has to be measured and then used, exactly like the viewport
+    // one did, and the document can also grow while the capture is in flight. The
+    // difference is that the document IS a region, so the rect cannot be dropped -
+    // what can be dropped is the picture the page has already contradicted.
+    const { driver, sendObject } = attachedDriver()
+    const offsets = [1200, 1260, 1260]
+    let reads = 0
+    sendObject.mockImplementation(async (method: string) => {
+      if (method === 'Page.getLayoutMetrics') {
+        const pageY = offsets[Math.min(reads, offsets.length - 1)] ?? 0
+        reads += 1
+        return { cssVisualViewport: { pageX: 0, pageY, clientWidth: 536, clientHeight: 757 }, cssContentSize: { width: 536, height: 3200 } }
+      }
+      return { data: 'PNG-' + reads }
+    })
+    const data = await driver.captureScreenshot(true)
+    // Measured at 1200, captured, re-read at 1260: the page moved, so that picture is
+    // thrown away. The second attempt starts and ends at 1260 and is delivered.
+    expect(sendObject.mock.calls.filter(call => call[0] === 'Page.captureScreenshot')).toHaveLength(2)
+    expect(data).toBe('PNG-3')
+  })
+
+  it('gives up after two attempts rather than looping on a page that keeps moving', async () => {
+    // A page scrolling continuously will not settle for a third try either, and a
+    // screenshot that never returns is worse than one that is a moment old.
+    const { driver, sendObject } = attachedDriver()
+    let reads = 0
+    sendObject.mockImplementation(async (method: string) => {
+      if (method === 'Page.getLayoutMetrics') {
+        reads += 1
+        return { cssVisualViewport: { pageX: 0, pageY: reads * 100, clientWidth: 536, clientHeight: 757 }, cssContentSize: { width: 536, height: 3200 } }
+      }
+      return { data: 'PNG-' + reads }
+    })
+    const data = await driver.captureScreenshot(true)
+    expect(sendObject.mock.calls.filter(call => call[0] === 'Page.captureScreenshot')).toHaveLength(2)
+    // The last attempt is delivered rather than nothing: it is the freshest picture
+    // that exists, and refusing it would leave a poll with no answer at all.
+    expect(data).toBe('PNG-3')
+  })
+
+  it('still reaches past the viewport when the capture IS the whole document', async () => {
+    // The flag did not go away, it got scoped. A full-page shot asks for a
+    // region larger than the compositor holds, which is exactly what the flag
+    // is for; turning it off here would be the opposite mistake.
+    const { driver, sendObject } = attachedDriver()
+    await driver.captureScreenshot(true)
+    expect(captureParams(sendObject).captureBeyondViewport).toBe(true)
+  })
+
   it('reports a page that describes no viewport rather than capturing blind', async () => {
     // With no viewport there is no region to name. Guessing one would capture
-    // something the caller never asked for and present it as the page.
+    // something the caller never asked for and present it as the page. Reached
+    // through the beyond-viewport call, which is the shape that measures.
     const { driver, sendObject } = attachedDriver('BASE64-JPEG', { cssLayoutViewport: { clientWidth: 536, clientHeight: 757 } })
-    await expectBrowserError(() => driver.captureFrame({}), 'capture-failed')
+    await expectBrowserError(() => driver.captureFrame({ captureBeyondViewport: true }), 'capture-failed')
     expect(sendObject.mock.calls.map(call => call[0])).toEqual(['Page.getLayoutMetrics'])
   })
 })
@@ -962,5 +1074,151 @@ describe('the scroll signal a live view waits on', () => {
     driver.onUserScroll(second)
     await driver.scroll(400)
     expect(second).toHaveBeenCalledTimes(1)
+  })
+})
+
+/**
+ * Two behaviours a panel user sees as "the picture is wrong", neither of which
+ * is observable from a rendered frame.
+ *
+ * A tab opened in the background that still claims the selection makes the
+ * strip draw two current tabs, and the panel streams whichever it reads last.
+ * A `type` call that clicks its field first fires the page's own click handler
+ * — measured as a `click:<field>` event — which on a combobox opens a dropdown
+ * nobody asked for. So both are asserted where the evidence actually is: the
+ * driver's own model for the flag, and the CDP traffic for the click.
+ */
+describe('opening in the background, and typing without clicking', () => {
+  /**
+   * A driver attached to a fake browser that can create and attach targets.
+   *
+   * `waitForLoad` is stubbed because no load event ever arrives here: the fake
+   * never navigates, and sitting out the driver's 5 s fallback would make every
+   * case below take five seconds to assert nothing.
+   * @returns the driver, already attached.
+   */
+  function openingDriver(): Driver {
+    const driver = makeDriver()
+    const internals = driver as unknown as Record<string, unknown>
+    let seq = 0
+    internals.client = {
+      isOpen: true,
+      send: async () => ({}),
+      sendObject: async (method: string) => {
+        if (method === 'Target.createTarget') {
+          seq += 1
+          return { targetId: `TARGET-${seq}` }
+        }
+        if (method === 'Target.attachToTarget') return { sessionId: `SESSION-${seq}` }
+        if (method === 'Runtime.evaluate') return { result: { objectId: `GLOBAL-${seq}` } }
+        return {}
+      },
+      on: () => () => undefined,
+      dispose: () => undefined,
+    }
+    internals.waitForLoad = async () => undefined
+    return driver
+  }
+
+  /** The selected flag as the strip reads it, straight off the tracked model. */
+  function selectedIds(driver: Driver): string[] {
+    const rows = (driver as unknown as { tabs: Map<string, { id: string, selected: boolean }> }).tabs
+    return [...rows.values()].filter(row => row.selected).map(row => row.id)
+  }
+
+  it('leaves exactly one tab flagged selected when a tab is opened in the background', async () => {
+    // Two flags at once is what the strip draws as two current tabs, and the
+    // panel streams whichever one it reads last. The count is the assertion:
+    // "the background tab is not selected" passes even while the first tab has
+    // been un-flagged, which is the same broken strip from the other side.
+    const driver = openingDriver()
+    const front = await driver.open('https://a.example/')
+    const behind = await driver.open('https://b.example/', { background: true })
+    expect(selectedIds(driver)).toEqual([front.id])
+    expect(behind.selected).toBe(false)
+  })
+
+  it('still selects the very first tab even when it was asked for in the background', async () => {
+    // The panel has to stream something, so with nothing else open the flag lands
+    // on this tab whatever the caller asked for. This is the branch that keeps
+    // "background" from meaning "invisible".
+    const driver = openingDriver()
+    const only = await driver.open('https://a.example/', { background: true })
+    expect(selectedIds(driver)).toEqual([only.id])
+  })
+
+  /**
+   * A driver that records the page queries a `type` call makes.
+   *
+   * `answers` is consumed in order by successive focus queries, the last one
+   * repeating, so a case can model "focus works", "focus fails and the click
+   * helper rescues it", and "neither works" without reaching into the driver.
+   * @param answers - what each focus query answers, in order.
+   * @returns the driver plus what it asked the page to do.
+   */
+  function typingDriver(answers: readonly boolean[]): {
+    driver: Driver
+    declarations: string[]
+    inserted: string[]
+  } {
+    const driver = makeDriver()
+    seedTab(driver)
+    const declarations: string[] = []
+    const inserted: string[] = []
+    let asked = 0
+    const internals = driver as unknown as { client: unknown }
+    internals.client = {
+      isOpen: true,
+      send: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'Input.insertText') inserted.push(String(params.text))
+        return {}
+      },
+      sendObject: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') return { result: { objectId: 'GLOBAL-1' } }
+        if (method === 'Runtime.callFunctionOn') {
+          declarations.push(String(params.functionDeclaration))
+          const answer = answers[Math.min(asked, answers.length - 1)]
+          asked += 1
+          return { result: { value: answer } }
+        }
+        return {}
+      },
+      on: () => () => undefined,
+      dispose: () => undefined,
+    }
+    return { driver, declarations, inserted }
+  }
+
+  it('focuses the field for typing without clicking it', async () => {
+    // The click is the defect: a real run recorded the page receiving
+    // `click:<field>` from a `type` call. One query, and it must be the
+    // focus-only helper — the clicking one contains `.click(`, which is what
+    // separates the two on the wire.
+    const { driver, declarations, inserted } = typingDriver([true])
+    await driver.typeText('hello', '#q')
+    expect(declarations).toHaveLength(1)
+    expect(declarations[0]).toContain('focus(')
+    expect(declarations[0]).not.toContain('.click(')
+    expect(inserted).toEqual(['hello'])
+  })
+
+  it('falls back to clicking an element focus cannot reach', async () => {
+    // A plain div acting as a text host has no tabindex, so focus() leaves the
+    // caret where it was. The click is the only way to move it, which is why the
+    // helper is kept rather than deleted — and why the fallback needs its own
+    // case instead of being assumed dead.
+    const { driver, declarations, inserted } = typingDriver([false, true])
+    await driver.typeText('hello', '#q')
+    expect(declarations).toHaveLength(2)
+    expect(declarations[1]).toContain('.click(')
+    expect(inserted).toEqual(['hello'])
+  })
+
+  it('reports a selector that is neither focusable nor clickable, and types nothing', async () => {
+    // Half a type call is worse than none: text inserted into whatever had focus
+    // lands in a box the caller never named.
+    const { driver, inserted } = typingDriver([false, false])
+    await expectBrowserError(() => driver.typeText('hello', '#nope'), 'selector-not-found')
+    expect(inserted).toEqual([])
   })
 })

@@ -4,8 +4,6 @@
 
 给 DeepSeek Harness（dsh）Web GUI 右侧栏加一个**可控的真实浏览器**：在对话旁边打开 DeepSeek 网页版、Bing、百度/有道翻译或任意网址，让你正在看的页面**成为模型能读、也能操作的那个页面**；并且在对话里选中一个词或一句话时，选区旁边会浮出一个小框，提供「AI 解释」「翻译」和「复制」。
 
-> TODO: screenshot
-
 ---
 
 ## 为什么需要它
@@ -24,7 +22,7 @@
 由此产生几条必须说清楚的性质：
 
 - **默认不弹窗口。** `headless` 默认打开，所以页面留在侧边栏里，不会有任何东西挡在对话前面。它仍然是你本机上一个真实的浏览器——不需要另外安装一个应用，你机器上需要已经装着 Chrome 或 Edge——只是你不主动要就看不见它。
-- **真实窗口可以随时叫出来。** `POST /api/sidebrowser/window` 带 `{"show": true}` 会把一个 Chrome 窗口放到你桌面上，`{"show": false}` 再收回去。Chrome 无法在运行中增删自己的窗口，所以这个开关是**用同一个 profile 目录重新拉起浏览器**——登录态因此得以保留，原来打开的页面（最多 3 个）会按网址重新打开。设置项 `headless` 效果一样，但需要重启 DSH 才生效。面板目前没有为这两者画出任何按钮。
+- **真实窗口可以随时叫出来。** 点面板的 `▣`，或由 agent 调用 `browser_window {action:"show"}`。Chrome 无法在运行中增删自己的窗口，所以这个开关是**用同一个 profile 目录重新拉起浏览器**——登录态因此保留，全部标签页及其稳定 id、归属和选中状态都会恢复；但未提交的文字可能丢失。设置项 `headless` 效果一样，但需要重启 DSH 才生效。
 - **按需启动。** 只有你第一次使用（打开标签页、调用工具、访问路由）时才会拉起浏览器；装载插件本身不会每次启动 Host 都弹窗。
 - **独立 profile 目录。** 插件给这个 Chrome 一个专用的 `--user-data-dir`，所以你在为此专门叫出来的那个窗口里**手动登录一次 DeepSeek**，登录态就会一直保留下来。这个登录流程正是整个功能的地基。
 - **这就是模型能读到 DeepSeek 网页的原因。** 模型需要页面文本，而跨域 frame 永远给不了它；一个 Host 端驱动的真实 Chrome 可以。
@@ -48,7 +46,7 @@
 ## 功能
 
 1. **右侧栏浏览器。** 在对话旁边开一个 tab（tab 类型 `sidebrowser-cdp`），打开 DeepSeek 网页版、Bing、百度翻译、有道翻译或任意 http(s) 网址。面板提供：可交互的实时画面、地址栏（可输入网址或直接搜）、后退 / 前进 / 刷新、输入条、「页面文本」开关，以及标签页条（新建 / 关闭 / 切换）。实时画面是主机 Chrome 的 screencast 投屏，**可以直接点、可以打字、可以滚动**；页面按侧栏的实际尺寸排版，所以画面没有黑边、字也不糊，侧栏拖宽拖窄画面跟着变。面板还保有一个最小高度，侧边栏再窄也只会把页面显示得小一点，而不是整个塌成空白。tab 的标题会跟着当前页面的标题走，标题太长会截断，鼠标悬停能看到完整内容。
-2. **Agent 工具。** 会话里的模型拿到 5 个 `browser_*` 工具，可以读页面、点击、输入、按键、滚动、导航、管理标签页、截图。工具和侧边栏**共用同一个 driver**：你手动开的页面，模型读的就是那一个；模型开的页面，也会出现在你的侧边栏里。可以用设置里的 `agentTools` 单独关掉这层能力而保留侧边栏。
+2. **Agent 工具。** 会话里的模型拿到 6 个 `browser_*` 工具：把页面当分页文本读、在页面上做动作（19 个动词，从一个点击到一个把文件内容拖进表单）、管理有名字的标签页、以及文字不够用时截图。工具和侧边栏**共用同一个 driver**：你手动开的页面，模型读的就是那一个；模型开的页面，也会出现在你的侧边栏里——正因为如此，标签页才带着 owner 和 name，好让一个会话读不到、改不了名、导航不走、也关不掉另一个会话的页面。可以用设置里的 `agentTools` 单独关掉这层能力而保留侧边栏。
 3. **选中文本小工具。** 在对话里选中任何词或一句话，旁边会出现一个小框：**AI 解释**（走 DeepSeek 网页版，不消耗 API 额度，用的是你网页版的对话历史）、**翻译**（走翻译站，按选区形状分流——见下文——只有在翻译站完全渲染不出可读文字时才回退到 DeepSeek 网页版）、**复制**。可以用设置里的 `selectionPopup` 关掉。
 
 ### 在面板里打字：输入条
@@ -148,7 +146,7 @@ pwsh -File scripts/install-local.ps1
 
 在右侧栏的引导页里点 **侧边浏览器**，或在已打开的格子里用它。首次使用时 Host 会拉起 Chrome，此时是无窗口的——桌面上什么都不会弹，页面直接出现在面板里。
 
-**要手动登录 DeepSeek，先把真实窗口叫出来。** 把插件那一行的 `headless` 设成 `false`（见[配置](#配置)）并重启 DSH，或者向 `POST /api/sidebrowser/window` 发一个 `{"show": true}`，免重启即时切换。在那个窗口里登录；profile 目录会记住登录态，之后通常不需要再登。用完把窗口收回去即可，页面照旧留在侧边栏里——这个开关是拿同一个 profile 重新拉起浏览器，不会把登录态丢掉。
+**要手动登录 DeepSeek 或完成验证码/安全验证，先把真实窗口叫出来。** 点面板上的 `▣`；agent 则会调用 `browser_window {action:"show"}`。也可以把插件那一行的 `headless` 设成 `false`（见[配置](#配置)）并重启 DSH。插件不会绕过验证码或网站安全检测。切换模式会重启 Chrome，全部标签页会恢复，但未提交文字可能丢失，正在编辑时请先保存。在那个窗口里登录；profile 目录会记住登录态，之后通常不需要再登。用完把窗口收回去即可，页面照旧留在侧边栏里——这个开关是拿同一个 profile 重新拉起浏览器，不会把登录态丢掉。
 
 面板上的地址栏接受完整 URL，也接受快捷名：`deepseek`、`bing`、`baidu`、`youdao`、`google`、`googleTranslate`。
 
@@ -156,18 +154,71 @@ pwsh -File scripts/install-local.ps1
 
 工具默认注册到会话的工具注册表里（如果当前部署提供了该注册表；没有的话侧边栏照常工作，只是少了面向模型的那部分）。
 
-| 工具 | 作用 | 主要参数 |
+| 工具 | 作用 | 返回 |
 | --- | --- | --- |
-| `browser_open` | 新标签页打开一个 URL，返回 tabId / title / url。永远开新标签页，不会把你当前的页面顶掉。 | `url`（完整 http(s) URL 或快捷名） |
-| `browser_read` | 读当前页面的**渲染文本**（`document.body.innerText`）+ 标题 + URL。可选返回标题 / 链接 / 表单字段清单，好让模型用真实 selector 而不是猜。 | `tabId`、`maxChars`（默认 8000，上限 200000）、`includeInventory` |
-| `browser_act` | 执行一个动作并返回确认与当前 URL / 标题。动作：`navigate` / `click` / `type` / `key` / `scroll` / `back` / `forward` / `reload`。 | `action`、`url`、`selector`、`text`、`key`、`x`、`y`、`deltaY`、`tabId` |
-| `browser_tabs` | 列出、新建、关闭、切换标签页。 | `action`（`list` 默认 / `open` / `close` / `select`）、`url`、`tabId` |
-| `browser_screenshot` | 把当前页面截图成 Host 上的 PNG 文件并返回**文件路径**（不是把 base64 塞进 transcript）。 | `tabId`、`fullPage`、`scale`（0.2–1，默认 0.5） |
+| `browser_open` | 在**新**标签页里打开一个 URL——永远是新的，不会把你当前的页面顶掉——并给它取名字。 | `tabId`、`name`、`owner`、`title`、`url`、`selected`，以及标签页上限触发淘汰时的 `closedOldest` |
+| `browser_read` | 读页面的**渲染文本**（`document.body.innerText`），是分页而不是截断。 | `text`、`title`、`url`、`truncated`、`total`、`offset`、`nextOffset`，要求时还有 `matches` / `inventory`；页面出过错时还有 `pageIssues` |
+| `browser_act` | 执行一个动作——下面共 19 个——作用于当前选中或你点名的那一个标签页。 | `action`，以及动作之后的 `url` 与 `title`；页面出过错时还有 `pageIssues` |
+| `browser_tabs` | 列出、新建、关闭、切换、改名、公开、批量关闭标签页。 | `tabs`（每个带 `id`、`name`、`owner`、`mine`、`title`、`url`、`selected`）、`count`，以及存在这个会话看不见的标签页时的 `hidden` |
+| `browser_screenshot` | 把页面（或其中某个元素）截成 Host 上的 PNG，返回**文件路径**（永远不是内联 base64）。 | `path`——Host 文件系统上的路径 |
+| `browser_window` | 查询、调出或收起真实 Chrome 窗口，供用户手动登录或完成安全验证。 | `visible`、`running`、`owned`、`restarting`；`show` 还附带交接提示 |
+
+每处 `tabId` 都接受 **id（`tab-3`）或 name（`zhihu-search`）**。
+
+`browser_act` 的动词表，按 schema 顺序：`navigate`、`click`、`doubleClick`、`rightClick`、`hover`、`type`、`key`、`scroll`、`scrollIntoView`、`focus`、`clear`、`select`、`setChecked`、`upload`、`drag`、`wait`、`back`、`forward`、`reload`。
+
+| 工具 | 参数 | 含义 |
+| --- | --- | --- |
+| `browser_open` | `url`（必填） | 完整 http(s) URL，或 `deepseek`、`bing`、`baidu`、`youdao`、`google`、`googleTranslate` 之一。其他 scheme（包括 `file:` 和 `javascript:`）一律以 `bad-url` 拒绝。 |
+| `browser_open` | `name` | 句柄：字母、数字、`_` 和 `-`。其它字符连成一串就压成一个连字符，超过 24 个字符是**截断，不是拒绝**（`"My   Tab!!"` 存成 `My-Tab`，40 个字符的名字存成 24 个）。不填就按站点起名（`bing`，末段是短单词时是 `github-com-repo`）；重名不是报错，而是加 `-2`、`-3`… 唯一会被拒的名字，是压完之后连一个字母或数字都不剩的。 |
+| `browser_open` | `shared` | 把这个标签页公开出去，让别的会话可以读、可以点。默认私有。 |
+| `browser_open` | `background` | 打开但不把侧边栏切过去（默认 `false`）。 |
+| `browser_read` | `tabId` | 读哪个标签页（id 或名字）；不填读当前选中的。 |
+| `browser_read` | `maxChars` | 返回字符上限：默认 8000，天花板 200000。 |
+| `browser_read` | `offset` | 从第几个字符开始——把上一次读到的 `nextOffset` 传回来就是翻页。 |
+| `browser_read` | `selector` | 只读匹配这个选择器的那一个元素，而不是整页。 |
+| `browser_read` | `find` | 报告这段文字出现了几次，附几段带偏移的片段。比翻页翻到那段只为确认它还在，便宜得多。 |
+| `browser_read` | `includeInventory` | 同时返回标题、链接和表单字段的 selector（默认 `false`）。点击或输入之前值得先来一次：这是「真实 selector」和「猜的 selector」的区别。 |
+| `browser_read` | `fromEnd` | 从末尾读取，适合聊天记录、日志和动态 feed（默认 `false`）；使用它时不要同时传 `offset`。 |
+| `browser_act` | `action`（必填） | 上面 19 个动词之一。 |
+| `browser_act` | `url` | `navigate`：完整 http(s) URL 或快捷名。 |
+| `browser_act` | `selector` | `click`、`doubleClick`、`rightClick`、`hover`、`type`、`focus`、`clear`、`select`、`setChecked`、`upload`、`scrollIntoView`、`wait` 的目标，以及 `drag` 的起点。 |
+| `browser_act` | `text` | `type`：要输入的内容。`wait`：要等的文字。 |
+| `browser_act` | `key` | `key`：`KeyboardEvent.key` 的取值——`Enter`、`Tab`、`Escape`、`ArrowDown`，或一个字面字符。合成的是 keyDown/keyUp 一对事件，所以页面级的按键处理会真的触发。 |
+| `browser_act` | `modifiers` | `key`、`click`、`doubleClick`、`rightClick`：形如 `"ctrl"` 或 `"ctrl+shift"` 的组合键。认的词是 `alt`/`option`、`ctrl`/`control`、`meta`/`cmd`/`command`/`win`、`shift`；其他词报 `bad-modifiers`，而不是悄悄变成一个普通按键。 |
+| `browser_act` | `button` | `click` 系列：`left`（默认）、`right` 或 `middle`。 |
+| `browser_act` | `clickCount` | `click` 系列：默认 1。要双击请用 `doubleClick`，别写 2。 |
+| `browser_act` | `x`、`y` | 视口坐标，**代替** selector 使用，可用于 `click`、`hover` 以及 `drag` 的起点。同时给 selector 和坐标的点击会被拒绝：一个目标，或者一个含糊的目标。 |
+| `browser_act` | `toSelector`、`toX`、`toY` | `drag`：放到哪里。 |
+| `browser_act` | `steps` | `drag`：中间鼠标移动的步数，默认 8——越多越平滑，也越慢。 |
+| `browser_act` | `deltaY` | `scroll`：垂直像素数，正数向下，默认 600。 |
+| `browser_act` | `options` | `select`：要选中的选项值或选项文字。 |
+| `browser_act` | `files` | `upload`：Host 上的绝对路径。每一个都要先在 `agentUploadRoots` 里过一遍，一个字节都还没动的时候就已经判完了。 |
+| `browser_act` | `checked` | `setChecked`：`true` 勾上，`false` 取消。 |
+| `browser_act` | `submit` | `type`：输入完再按一次回车（默认 `false`）。 |
+| `browser_act` | `timeoutMs` | `wait`：默认 8000，天花板 60000。超时是一个答案而不是故障：结果是 `waited: false`，页面还在那儿，可以接着读。 |
+| `browser_tabs` | `action` | `list`（默认）、`open`、`close`、`select`、`rename`、`share` 或 `close-mine`。 |
+| `browser_tabs` | `url` | `open`：完整 URL 或快捷名。 |
+| `browser_tabs` | `tabId` | 要操作的标签页，id 或名字。`close-mine` 时表示唯一要留下的那一个。 |
+| `browser_tabs` | `name` | `open` 和 `rename`：给标签页起的句柄。给**用户自己开的**标签页改名，等于把它认领给这个会话——这是 agent 收养一个标签页的唯一途径，也是让改名不至于沦为装饰的那一步。 |
+| `browser_tabs` | `shared` | `open` 和 `share`：别的会话能不能读、能不能点这个标签页。不填时 `open` 用插件设置，`share` 把不填当作 `true`。 |
+| `browser_tabs` | `background` | `open`：打开但不切侧边栏（默认 `false`）。 |
+| `browser_screenshot` | `tabId` | 截哪个；不填截当前选中的。 |
+| `browser_screenshot` | `selector` | 只截匹配的元素，而不是整页。 |
+| `browser_screenshot` | `fullPage` | 截整个可滚动页面（默认 `false`）。 |
+| `browser_screenshot` | `scale` | 缩放系数，0.2–1，默认 0.5；超出范围是夹到边界，不是拒绝。 |
+
+标签页是**有名字、有归属**的东西，不只是一个 id：id 是机器用的键，name 是模型能从请求里猜出来、也能在拒绝里复述的句柄，而 owner 是把一个会话挡在另一个会话页面之外的那一层。完整契约——归属矩阵、数量上限、上传白名单——在 [docs/AGENT-TAB-CONTRACT.md](docs/AGENT-TAB-CONTRACT.md)。
 
 几个刻意的设计选择：
 
-- **没有 raw `eval` 工具，也没有接受任意 JavaScript 的路由。** 唯一的求值端点是 `POST /api/sidebrowser/eval-safe`，它只接受 `{operation}` 为 `click` / `type` / `key` / `scroll` / `read` 五个具名操作之一；每个操作都映射到一个 driver 方法，而那个方法的页面函数是**插件自己写死的字面量**，调用方传进来的值一律经 `Runtime.evaluate` 的 `args` 以序列化方式送入，永远不会被拼接成代码。在用户已登录的浏览器里执行任意 JS，等于把页面内容变成注入向量——这条线插件不越。
+- **没有 raw `eval` 工具，也没有接受任意 JavaScript 的路由。** 唯一的求值端点是 `POST /api/sidebrowser/eval-safe`，它接受十一个具名操作：`click` / `type` / `key` / `scroll` / `hover` / `scroll-into-view` / `focus` / `clear` / `select` / `set-checked` / `read`。每个操作都映射到一个 driver 方法，而那个方法的页面函数是**插件自己写死的字面量**，调用方传进来的值一律经 `Runtime.evaluate` 的 `args` 以序列化方式送入，永远不会被拼接成代码。在用户已登录的浏览器里执行任意 JS，等于把页面内容变成注入向量——这条线插件不越。**`upload` 是这条路由点名拒绝的那一个操作**，尽管 driver 本身会做：这条路由在面板的 origin 里谁都能打到，而上传是把本机文件读进页面，所以一个被攻陷的客户端泄的是磁盘而不是页面。上传只存在于 agent 工具那条路上，并且要先过上传白名单。
+- **失败的请求会挂在「引起它的那个回答」上，字段叫 `pageIssues`。** 页面报了失败请求（HTTP 4xx/5xx，带方法、url、状态码和响应体前 2048 字符）、控制台报错，或弹出对话框时，接下来那次 `browser_act` / `browser_read` 会多带一个可选键把它们列出来。页面正常时这个键**整条都不出现**，不是空对象——常见情况不该为这个功能付钱。对话框既被记录也**被自动接受**：一个没人按掉的 `alert` 会把 renderer 停在那条语句上，卡死的页面会让之后每一次调用都超时，而不是给出答案。这个能力存在的理由是：B 站投稿那次返回 HTTP 412、响应体里写着 `{"code":244001}`，没人去读，于是失败被误判成「无头浏览器风控」——页面早就把原因说清楚了。每次回答最多取三条响应体；页面自己取消的请求不算失败，因为被覆盖的搜索是页面在正常工作。
 - **拒绝是返回值，不是异常。** 「这个页面需要登录」这类域内拒绝以 `ok:false` 的结构化结果返回，模型应该据此告诉用户，而不是当作内部故障去重试。常用 code：`no-browser`、`bad-url`、`selector-not-found`、`tab-not-found`、`no-tab`。
+- **拒绝不会把它保护的东西复述一遍。** 针对别的会话私有标签页的拒绝只带 code 和出路，刻意不带那个标签页的标题或 URL——把标题回过去，泄露的正是这条规则存在的理由。
+- **归属类拒绝会说清是谁的、该怎么走。** `tab-not-yours` 出现在三种场合：关用户自己开的标签页、碰别的会话的标签页、导航或关闭一个「已共享给你」的标签页；消息里总会说明它属于谁、以及该改做什么（「open your own tab for that page」）。`bad-tab-name` 会告诉你它要的形状（至少一个字母或数字、最多 24 个字符），而不是只丢一个「不行」。
+- **表单类动作按页面的事实拒绝，不按模型的想象。** `option-not-found` 表示那个 `<select>` 里没有这个值或这段文字；`not-checkable` 表示那个元素不是复选框或单选框；`bad-modifiers` 表示组合键里有一个词根本不是修饰键——否则就会出现「本想按 ctrl+n，结果页面收到一个 n」这种没人看得见的失败。
+- **上传只是工具动作，也只存在于工具里。** 没有 `/upload` 路由，所以一个页面（或任何能碰到回环路由的东西）没法把路径塞给这个插件。`browser_act {action:"upload"}` 是唯一入口，而它在归属检查之前、在打开任何文件之前，先把每条路径对照 `agentUploadRoots` 过一遍。code 有 `upload-not-configured`、`upload-not-found`、`upload-not-absolute`、`upload-outside-roots`、`upload-not-a-file`，每种拒绝都会把「本来接受哪些根目录」列出来。
 - **只允许 http/https。** `file:`、`javascript:` 等 scheme 一律拒绝。
 - **截图返回路径而非图片数据。** 一张 base64 PNG 是几 MB，放进会话记录会污染之后每一次上下文窗口；写到临时文件并返回路径，模型要用时自己去读。
 
@@ -213,6 +264,9 @@ Host 侧的 `Config`（`src/index.ts` 里的 schema）是这些字段的唯一�
 | `shortcuts` | string | `''` | 快捷入口网址，每行一条 `名称 网址`。**保留，但面板里已经不再显示这一行按钮** —— 是应用户要求删掉的。字段留着，是为了你已经填过的内容不会从设置里凭空消失；直接在面板地址栏输网址就行，裸域名和搜索词都认。 |
 | `targetLanguage` | string | `zh-Hans` | 翻译目标语言，BCP 47 标签。 |
 | `translationEngine` | string | `auto` | 「翻译」优先用哪个翻译站。`auto` 不是某一个站点：单个词走有道词典，句子走 Bing 翻译；`youdao` / `bing` / `baidu` 则把任意选区都固定到那一个站点。 |
+| `agentTabCap` | number | `8` | 一个会话最多同时占几个标签页，0–20，`0` 表示不设上限。Host 收不到「某个会话结束了」这种事件，所以那一刻没法回收标签页——这个上限限住的是「一个从不关标签页的模型」对你那条标签栏能造成的破坏：每当它开的标签页超出上限，就关掉**它自己**最旧的那一个。默认 8，是因为一次调研跑得开，而条数仍在一眼看得过来的范围内。 |
+| `agentUploadRoots` | string | 空 | `upload` 允许取文件的目录，用 `;`、`,` 或换行分隔。**留空则拒绝一切上传。** 冒号刻意**不是**分隔符：在 Windows 上它是每个绝对路径的一部分，拿它来切会把 `E:\work` 切成 `E` 和 `\work`。 |
+| `agentTabSharing` | boolean | `false` | agent 开出来的标签页是否默认公开给别的会话。默认关，因为另一个默认值**失败时不发声**：两个 agent 同时干活，会各自读到对方正在看的页面，包括你登录着的那些。 |
 
 **抓帧间隔的单位陷阱**：Host 存的是**毫秒**（`captureIntervalMs`），设置卡片里显示和编辑的是**秒**。卡片在自己的两个边界上换算，外部代码不用知道这件事——但你如果直接编辑 `settings.yaml`，写的是毫秒。
 
@@ -234,12 +288,17 @@ Host 侧的 `Config`（`src/index.ts` 里的 schema）是这些字段的唯一�
 | GET | `/state` | 当前浏览器快照（attached / loading / title / url / 当前 tab）+ 可用快捷名 |
 | POST | `/window` | 显示（`{"show": true}`）或收回（`{"show": false}`）真实 Chrome 窗口；用同一个 profile 目录重新拉起 |
 | POST | `/navigate` `/back` `/forward` `/reload` | 导航与历史 |
-| GET | `/tabs`；POST `/tabs/open` `/tabs/close` `/tabs/select` | 标签页 |
-| POST | `/screenshot` | 单次截图（`fullPage`、`scale`） |
+| GET | `/tabs`；POST `/tabs/open` `/tabs/close` `/tabs/select` | 标签页。列表返回完整的标签页记录——`id`、`name`、`owner`、设置了就有的 `shared`、`url`、`title`、`selected`——而 `name` 就是所有面向 agent 的参数可以拿来顶替 id 的那个句柄，所以标签条画出来的字和工具寻址用的字是同一个。`/tabs/open` 还接受可选的 `name` 和 `shared`；从面板条上开出来的标签页**不带 owner**——只有 agent 工具会盖上这个戳，因为你自己开的标签页就是你的 |
+| POST | `/tabs/rename` | 给标签页换名字（`tabId` 和 `name` 都必填，缺名字是 `tab-name-required`）。回答里带上那个标签页，所以标签条不用再发一次 `/tabs` 才能重绘 |
+| POST | `/tabs/share` | 把标签页公开给别的会话，或收回（`tabId` 和 `shared` 都必填，缺 `shared` 是 `shared-required`）。`shared` 是必填而不是有默认值：这是一个隐私开关，而一个缺字段却悄悄答 `true` 的默认值，会是这里唯一一个没有任何可见症状的失败 |
+| POST | `/screenshot` | 单次截图（`fullPage`、`scale`）。这里 `scale` 默认 1，而工具那边默认 0.5：面板平时是拿画质换带宽，而一次明确的截图请求就是在要那张图 |
+| POST | `/client-report` | 客户端半边的自我陈述，和 Host 自己的帧 id 存在一起，这样两边的说法不一致时能在一个地方看见 |
+| GET | `/client-report-state` | 把那份报告读回来。单开一条路径，是因为路由表按路径索引，同一个路径上放一个 GET 和一个 POST 只会留下一个能到达 |
+| GET | `/reveal` | agent 驱动浏览器活动的单调计数器，外加它属于哪个会话；**收起的**面板轮询它，数字一动就展开。刻意做成这里最便宜的一条路由——两个内存里的值，不碰 driver、不调 `snapshot()`、不做任何浏览器 I/O——所以它没有可能让一个正在关闭的面板攥着 socket 的 await |
 | GET | `/frame` | 变更检测后的实时帧：页面没变就只回元数据、不带 payload。它还接受一个可选的 `?have=<frameId>`——客户端手里最新的那一帧的 id——这样在 Host 首次抓帧之后才挂载的面板，会拿到自己缺的那一帧，而不是收到一条关于「它从没见过的那一帧」的「未变更」。changed 分支除了图片还带上 `url` / `title` / `frameId` / `capturedAt` |
-| POST | `/text` | 页面文本，可选 `includeInventory` |
+| POST | `/text` | 页面文本。接受 `maxChars`、`offset`（拿上一次读到的 `nextOffset` 接着翻，长页面就能一页页读）、`selector`（只读某一个元素）、`find`（报出某个子串出现在哪，而不必把整页拿回来）、`includeInventory`、`fromEnd`（截断时保留结尾而不是开头——聊天里最新的一轮在底部）以及 `tabId`。回答里带 `total` / `offset` / `nextOffset`，所以翻页是精确的而不是估的 |
 | POST | `/click` `/type` `/key` `/scroll` | 输入操作 |
-| POST | `/eval-safe` | 一小组具名操作（click / type / key / scroll / read），**不是**任意求值 |
+| POST | `/eval-safe` | 十一个具名操作（click / type / key / scroll / hover / scroll-into-view / focus / clear / select / set-checked / read），**不是**任意求值。`upload` 在这里是刻意拒绝的——它是唯一一个能把「来自面板 origin 的请求」变成「读本机文件」的动词——只存在于 `browser_act` 那条路上，并且要先过上传根目录 |
 
 ---
 
@@ -252,17 +311,19 @@ Host 侧的 `Config`（`src/index.ts` 里的 schema）是这些字段的唯一�
 - **读取页面上的一切。** `browser_read` 返回当前页面的渲染文本。你让它打开什么，它就能读到什么——包括你登录后的私人页面。
 - **在你的页面上点击和输入。** `browser_act` 可以点按钮、往输入框里打字、按回车提交表单。这意味着它能代表你做出任何网页上的动作。
 - **在真实浏览器里操作。** 它驱动的是你本机上一个真实的 Chrome，用的是真实 profile 和你真实的登录态。窗口默认是藏起来的；把它叫出来，你就能全程看到它在做什么。
+- **往页面上传文件。** 这是这里唯一一个把数据**搬出这台机器**的动作：`browser_act {action:"upload"}` 把 Host 上的文件交给一个远程页面，而具体交哪个文件是模型决定的。所以它被允许的目录围住了（`agentUploadRoots`）；路径在碰到页面之前就被判完，对照的是文件的**真实**位置而不是写下来的那串字符。
 
 **它不会做什么**
 
 - **不发往任何第三方服务。** 除了你主动打开的那些网站本身，没有任何数据被发送出去。唯一的运行时依赖是 `ws`，用来连你自己机器上的 Chrome 调试端口。
-- **不执行任意脚本。** 没有 `eval` 工具，也没有接受任意 JavaScript 的路由。唯一的求值端点是 `/eval-safe`，它只接受五个具名操作（`click` / `type` / `key` / `scroll` / `read`）之一；每个都映射到 driver 的一个方法，而那个方法的页面函数是插件写死的字面量，调用方的值通过 `Runtime.evaluate` 的 `args` 以序列化方式传入，永远不会被拼进代码里。
+- **不执行任意脚本。** 没有 `eval` 工具，也没有接受任意 JavaScript 的路由。唯一的求值端点是 `/eval-safe`，它接受十一个具名操作（`click` / `type` / `key` / `scroll` / `hover` / `scroll-into-view` / `focus` / `clear` / `select` / `set-checked` / `read`）；每个都映射到 driver 的一个方法，而那个方法的页面函数是插件写死的字面量，调用方的值通过 `Runtime.evaluate` 的 `args` 以序列化方式传入，永远不会被拼进代码里。对 `upload` 它刻意回 `unknown-operation`：driver 会做，但这条路由在面板的 origin 里谁都能打，而上传就是一次挂着页面的磁盘读取。
 - **不碰你的日常浏览器。** 它用的是一个独立的 Chrome profile 目录，不会读你平时的浏览记录、Cookie 或已登录的其它站点。
 
 **你需要知道的边界**
 
 - **登录态是持久的。** 专用 profile 目录里的 DeepSeek 登录会一直保留，直到你删掉那个目录——窗口开关也不例外，它是用同一个目录重新拉起浏览器的。目录默认在临时目录下（`<tmp>/dsh-sidebrowser-<用户名>`），也可以用 `userDataDir` 指到你自己的位置。想彻底清除登录态，删掉那个目录即可。
 - **插件卸载时会关掉它启动的 Chrome。** 这是有意为之：留一个开着调试端口的浏览器在后台不是好结果。
+- **上传的边界是目录，不是文件。** 白名单写的是目录，把它指向一个专用文件夹，不要指向你的用户目录或磁盘根——目录里的所有东西都在边界内。留空则拒绝一切上传（这是更严的那个设置）。路径先按字面判一次、解析完链接再判一次，所以 `..` 和一个指向外面的符号链接都会失败。
 - **控制路由只能本机调用。** 回环 socket + Host/Origin 校验 + 浏览器标记这三道检查一起挡住远程和跨站访问。但这仍然是一个「能操作已登录浏览器」的端点，请不要把它暴露到局域网或公网。
 - **截图是明文的。** 侧边栏里的实时画面就是主机上那个浏览器在显示的一切；如果那个页面上有敏感信息，截图里就有。
 
@@ -292,6 +353,8 @@ pnpm verify:real # 驱动**真实 Chrome** 与**真实页面**（见下）
 ```bash
 pnpm run verify:bundle        # 客户端 bundle 的 loader 信封、模块形状、注入表、标签身份
 pnpm run verify:real          # 40 项 —— browser_* 工具与 DeepSeek 网页版桥接
+pnpm run verify:agent-tabs    # 64 项 —— 标签页命名、归属矩阵、上限与 close-mine，在真 Chrome 上走工具
+pnpm run verify:act-actions   # 121 项 —— 19 个动作动词与归属矩阵，在真 Chrome 上跑
 pnpm run verify:live          # 17 项 —— 实时传输端到端
 pnpm run verify:live:fetch    # 16 项 —— 长轮询传输
 pnpm run verify:live:quality  # 24 项 —— 分辨率、闪跳、节奏、JPEG 质量
@@ -301,7 +364,7 @@ pnpm run verify:live:latency  # 帧的端到端延迟
 pnpm run verify:deepseek-web  # 离线 44 项，`SIDEBROWSER_LIVE=1` 时 50 项
 ```
 
-改 `browser_*` 工具之后跑 `verify:real`；改实时画面相关的东西之后跑 `verify:live:*`。
+改 `browser_*` 工具之后跑 `verify:real`；改标签页命名、归属、上限或 `close-mine` 之后跑 `verify:agent-tabs`；动过任何一个 `browser_act` 动词或它背后那道权限检查之后跑 `verify:act-actions`；改实时画面相关的东西之后跑 `verify:live:*`。
 
 `pnpm run verify:real` 直接 import 生产代码里的 driver、`browser_*` 工具和 DeepSeek 网页版桥接，
 启动真实 Chrome，对着真实页面跑 **40 项断言**：
@@ -314,6 +377,8 @@ pnpm run verify:deepseek-web  # 离线 44 项，`SIDEBROWSER_LIVE=1` 时 50 项
 | `browser_screenshot` | PNG 真的落盘且非空 |
 | AI 解释 | 找到输入框、打字、回车、等待流式回答，取出的文本是**模型的回复**——既不包含你的提问，也不带模型标签 |
 | 翻译 | 站点带着待译文本被打开、译文留在页面上、并如实报告用的是哪个引擎 |
+
+这张表对自己的年纪是诚实的。`verify:real` 早于归属模型，也早于大部分动词：19 个 `browser_act` 动作里它只驱动了三个（`type`、`click`、`scroll`），而它的 `navigate` 是一次拒绝，不是一次导航。标签页命名、归属矩阵、标签页上限和 `close-mine` 归 `verify:agent-tabs`——**实测 64/64**，无头，跑在自己的临时 profile 里。动词表归 `verify:act-actions`——同样方式**实测 121/121**——它把其中十五个动词逐个驱动到自己拥有的那个页面上——那页面会记下每个动词对它做了什么——再让另一个会话在一个私有标签页上把这十九个动词全试一遍，事后那个页面一个字节都没变。还有四个动词就页面而言仍只有 spy 断言（`select`、`setChecked`、`key`、`upload`），[`docs/VERIFICATION.md`](docs/VERIFICATION.md) 把它们逐条分开记着，而不是让一道绿灯的门盖过去。
 
 `verify:live:quality` 与 `verify:live:aspect` 是专门看守"画面被拉伸"这条用户最响的抱怨的。
 `verify:live:aspect` 里**故意放了一个对照项**：把旧 bug 的那对尺寸（加宽后的宽 + 原高，
@@ -334,10 +399,13 @@ src/
     driver.ts               有状态控制器：启动 Chrome、持有 tab、把意图翻译成 CDP 调用
     screenshot-stream.ts    定时抓帧 + 变更检测 + 单帧保留（实时投屏不可用时的回退路径）
     screencast-bridge.ts    实时投屏源：持有一条 Chrome screencast，跟随标签切换，向订阅者分发帧
+    tab-name.ts             标签页名字：给 URL 起 slug、24 字符上限、重名后缀。纯字符串处理（不 import BrowserError，否则 driver.ts 和本文件会互相 import）
   host/
     routes.ts               /api/sidebrowser 控制路由与信任围栏
     live-gateway.ts         /api/sidebrowser/live 的 WebSocket：帧分发、输入转发、视口锁定、连接计数
-    agent-tools.ts          5 个 browser_* 工具
+    agent-tools.ts          6 个 browser_* 工具
+    tab-policy.ts           归属矩阵收敛成一个函数：自己的 / 用户的 / 别的会话的标签页，按权限逐条判定
+    upload-guard.ts         上传白名单，判两次（先字面，再 realpath）。纯函数，所以符号链接逃逸和前缀相邻这两种情形不用开浏览器就能测
   client/
     index.ts                客户端插件入口（无 JSX，转发 surfaces 的导出）
     surfaces.tsx            所有注册：tab 类型、正文、标题、菜单项、页脚行、设置卡片、选区小框宿主

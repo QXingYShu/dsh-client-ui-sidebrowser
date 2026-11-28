@@ -134,6 +134,7 @@ const VALID_ARGS: Record<string, Record<string, unknown>> = {
   browser_act: { action: 'reload' },
   browser_tabs: {},
   browser_screenshot: {},
+  browser_window: { action: 'status' },
 }
 
 describe('reveal counter route', () => {

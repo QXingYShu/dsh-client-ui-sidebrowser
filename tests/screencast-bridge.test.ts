@@ -1768,6 +1768,26 @@ describe('frames during a scroll gesture', () => {
     bridge.stop()
   })
 
+  it('asks for a capture that does not disturb the page it is photographing', async () => {
+    // The fallback fires on a 66 ms beat for the length of a gesture, so whatever
+    // it asks for happens ~13 times a second and the page sees all of it. A clip
+    // plus `captureBeyondViewport` makes Chrome re-lay-out the document at 1x1 to
+    // build the requested rect: measured on one real gesture, the page's own JS saw
+    // `innerWidth === 1` 1.04 times per capture, and a responsive page stayed
+    // deformed for the whole scroll (its media-query markers fired 0 of 8 times
+    // while script markers fired 8 of 8 - every frame looked right and the page was
+    // wrong). Asking for neither the clip nor the beyond-viewport rect took it to
+    // 0.00 per capture at the same picture and the same cost, so naming no region
+    // is the shape this loop must use.
+    const { harness, bridge } = await runningBridge()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    const request = harness.captures[0]?.request
+    expect(request?.clip).toBeUndefined()
+    expect(request?.captureBeyondViewport).toBeUndefined()
+    bridge.stop()
+  })
+
   it('hands the live view back to the screencast once the gesture stops', async () => {
     const { harness, bridge, frames } = await runningBridge()
     harness.scroll()
@@ -1776,6 +1796,156 @@ describe('frames during a scroll gesture', () => {
     expect(frames.at(-1)?.data).toBe('BACK-FROM-SCREENCAST')
     expect(frames.at(-1)?.source).toBeUndefined()
     bridge.stop()
+  })
+
+  it('does not ask for a picture of a page that has not finished painting', async () => {
+    // Measured on one real wheel: the band at the top of the frame is exactly as
+    // tall as the wheel's delta (40px -> 8.0% of the frame, 160px -> 31.9%,
+    // 400px -> 79.7%), and every wait of 60 ms or more after that wheel was clean
+    // while the zero wait was not. So a tick that lands inside that window is
+    // skipped rather than captured — a capture taken and then dropped would cost a
+    // screenshot and would be a banded picture the driver had to produce.
+    //
+    // The loop beats every 66 ms and the window is 60, so which ticks this catches
+    // depends on where the wheel falls between beats — which is exactly the real
+    // case, since a gesture's wheels do not line up with it.
+    const { harness, bridge, frames } = await runningBridge()
+    harness.emit({ data: 'FROM-SCREENCAST', deviceWidth: 536, deviceHeight: 757 })
+    harness.scroll()
+    expect(frames).toHaveLength(1)
+
+    // The first beat is 66 ms after the wheel, so it is already outside the window.
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    expect(harness.captures).toHaveLength(1)
+
+    // A wheel 14 ms after that beat leaves the next one 52 ms later: inside.
+    await vi.advanceTimersByTimeAsync(14)
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(52)
+    expect(harness.captures).toHaveLength(1)
+    expect(frames).toHaveLength(2)
+
+    // The beat after it is 118 ms past the wheel, and the loop works again — so
+    // this is a window rather than a loop that stopped.
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    expect(harness.captures).toHaveLength(2)
+    expect(frames).toHaveLength(3)
+    expect(frames.at(-1)?.source).toBe('capture')
+    bridge.stop()
+  })
+
+  it('leaves the last word to a frame of the settled page', async () => {
+    // The whole point of the closing frame: a still page makes the screencast push
+    // nothing, so the final mid-gesture frame is the one the user keeps looking at.
+    // If that frame is banded it stays banded forever, which is the reported fault.
+    const { harness, bridge, frames } = await runningBridge()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    expect(frames.at(-1)?.data).toBe('CAPTURED-JPEG')
+
+    // The page is now still, and the closing capture is what it looks like.
+    harness.setCaptureAnswer('SETTLED-JPEG')
+    await vi.advanceTimersByTimeAsync(SETTLE_MS)
+    expect(frames.at(-1)?.data).toBe('SETTLED-JPEG')
+    expect(frames.at(-1)?.source).toBe('capture')
+    // Published at the size of the frames around it, so the picture does not change
+    // shape at the moment the gesture ends.
+    expect(frames.at(-1)?.width).toBe(frames[0]?.width)
+    expect(frames.at(-1)?.height).toBe(frames[0]?.height)
+    bridge.stop()
+  })
+
+  it('keeps the screencast suppressed while that closing frame is being taken', async () => {
+    // The closing frame is taken asynchronously, so there is a window in which the
+    // gesture is over but the last published picture is still the mid-gesture one.
+    // A screencast frame arriving then is whatever the compositor last presented,
+    // which is the thing this whole path exists not to show. It is held here so the
+    // window stays open long enough to see.
+    const { harness, bridge, frames } = await runningBridge()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+
+    let release = (): void => undefined
+    const held = new Promise<void>(resolve => { release = resolve })
+    harness.holdCaptures(held)
+    await vi.advanceTimersByTimeAsync(SETTLE_MS)
+    // The closing capture is on the wire and unanswered.
+    harness.emit({ data: 'MID-CLOSING', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames.at(-1)?.data).not.toBe('MID-CLOSING')
+    expect(frames.at(-1)?.data).toBe('CAPTURED-JPEG')
+
+    release()
+    harness.releaseCaptures()
+    await vi.advanceTimersByTimeAsync(0)
+    harness.setCaptureAnswer('SETTLED-JPEG')
+    // Once the closing capture resolves the fallback is gone, and the screencast
+    // owns the view again.
+    harness.emit({ data: 'AFTER-CLOSING', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames.at(-1)?.data).toBe('AFTER-CLOSING')
+    bridge.stop()
+  })
+
+  it('stands down anyway when the closing frame cannot be taken', async () => {
+    // Three failures in a row is what stands a fallback down, and the closing frame
+    // is one more ask of the same browser. A refusal there must not throw, must not
+    // put the fallback back, and must not leave the screencast suppressed — the
+    // panel keeps its last picture, which is the best that can be done with a
+    // browser that is not answering.
+    const { harness, bridge, frames } = await runningBridge()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    // Let the mid-gesture ticks run, so the failure armed next belongs to the
+    // closing capture alone rather than to one of them. Beats land at 66, 132 and
+    // 198 ms, and the last of them is 52 ms before the settle.
+    await vi.advanceTimersByTimeAsync(SETTLE_MS - TICK_MS - 10)
+    expect(harness.captures).toHaveLength(3)
+
+    harness.failNextCapture(new Error('the session is gone'))
+    await vi.advanceTimersByTimeAsync(10)
+    expect(harness.captures).toHaveLength(4)
+    expect(harness.onError).toHaveBeenCalledTimes(1)
+
+    harness.emit({ data: 'AFTER-FAILED-CLOSING', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames.at(-1)?.data).toBe('AFTER-FAILED-CLOSING')
+    // The loop is gone, and nothing is left armed behind the ended gesture.
+    expect(vi.getTimerCount()).toBe(1)
+    bridge.stop()
+  })
+
+  it('treats a wheel during the closing wait as the gesture continuing', async () => {
+    // A capture is not instant, so a wheel can land between the settle timer firing
+    // and the closing frame arriving. That frame would then be a picture of a page
+    // that has started moving again, and the loop it stood down has to be running
+    // or the fallback goes on suppressing the screencast with nothing replacing it.
+    const { harness, bridge, frames } = await runningBridge()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    const beforeClosing = harness.captures.length
+
+    harness.setCaptureAnswer('SETTLED-JPEG')
+    await vi.advanceTimersByTimeAsync(SETTLE_MS)
+    expect(frames.at(-1)?.data).toBe('SETTLED-JPEG')
+
+    // The gesture resumes: the loop runs again, and the screencast stays suppressed.
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    expect(harness.captures.length).toBeGreaterThan(beforeClosing + 1)
+    harness.emit({ data: 'MID-GESTURE', deviceWidth: 536, deviceHeight: 757 })
+    expect(frames.at(-1)?.data).not.toBe('MID-GESTURE')
+    bridge.stop()
+  })
+
+  it('does not close the gesture with a capture when the bridge is stopping', async () => {
+    // `stop()` is tearing the live view down, not ending a gesture: it has already
+    // emptied the listeners this would publish into, so a capture here would be one
+    // more screenshot for a picture nobody is showing.
+    const { harness, bridge } = await runningBridge()
+    harness.scroll()
+    await vi.advanceTimersByTimeAsync(TICK_MS)
+    const before = harness.captures.length
+    await bridge.stop()
+    await vi.advanceTimersByTimeAsync(SETTLE_MS * 2)
+    expect(harness.captures).toHaveLength(before)
   })
 
   it('stays in the fallback while the wheels keep coming', async () => {

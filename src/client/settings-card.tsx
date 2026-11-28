@@ -78,6 +78,27 @@ export interface SideBrowserSettings {
   translationEngine?: string
   /** Extra quick-launch shortcuts, one `name url` per line. */
   shortcuts?: string
+  /**
+   * How many tabs one session may keep open at the same time.
+   *
+   * `0` is a real choice — no cap at all — and is stored as such rather than as
+   * "unset", so the two meanings stay distinguishable in the document.
+   */
+  agentTabCap?: number
+  /**
+   * Directories an agent may upload files from, separated by semicolons or
+   * commas. Empty means no uploads are allowed at all, which is the safe
+   * default for a field that hands the model a filesystem.
+   */
+  agentUploadRoots?: string
+  /**
+   * Whether a tab an agent opens is readable by other conversations by default.
+   *
+   * Off, so two conversations sharing one browser cannot read each other's
+   * pages unless one says so per tab. On, for a user who drives several agents
+   * as one team and would rather they all see the same pages.
+   */
+  agentTabSharing?: boolean
 }
 
 /** The snapshot a field as the card renders it. */
@@ -158,6 +179,7 @@ export interface SettingsSubscription {
 /** Default values used when the Host has no user-layer entry. */
 export const DEFAULT_SETTINGS: Required<Pick<SideBrowserSettings,
   'enabled' | 'selectionPopup' | 'agentTools' | 'autoReveal' | 'defaultUrl' | 'captureIntervalMs' | 'targetLanguage' | 'translationEngine'
+  | 'agentTabCap' | 'agentUploadRoots' | 'agentTabSharing'
 >> = {
   enabled: true,
   selectionPopup: true,
@@ -175,6 +197,18 @@ export const DEFAULT_SETTINGS: Required<Pick<SideBrowserSettings,
   // get back to automatic. The id is imported, not written: two literals are what
   // let the two drift apart in the first place.
   translationEngine: AUTO_ENGINE_ID,
+  // Eight tabs is enough for a research run and few enough that a model that
+  // forgets to close anything cannot bury the strip. It has to match the Host
+  // schema's default, or a card that never read /config would show one number
+  // while the Host enforced another.
+  agentTabCap: 8,
+  // Empty grants nothing. Upload roots are machine-specific and must be an
+  // explicit user choice rather than a path inherited from a developer machine.
+  agentUploadRoots: '',
+  // Off, and this is the one default here that is a privacy decision rather
+  // than a taste one: two conversations sharing this browser would otherwise
+  // read each other's pages, including whatever the user is signed into.
+  agentTabSharing: false,
 }
 
 /**
@@ -212,6 +246,9 @@ export function effectiveSettings(settings: SideBrowserSettings | undefined): Ef
     targetLanguage: settings?.targetLanguage ?? DEFAULT_SETTINGS.targetLanguage,
     translationEngine: settings?.translationEngine ?? DEFAULT_SETTINGS.translationEngine,
     shortcuts: settings?.shortcuts ?? '',
+    agentTabCap: settings?.agentTabCap ?? DEFAULT_SETTINGS.agentTabCap,
+    agentUploadRoots: settings?.agentUploadRoots ?? DEFAULT_SETTINGS.agentUploadRoots,
+    agentTabSharing: settings?.agentTabSharing ?? DEFAULT_SETTINGS.agentTabSharing,
   }
 }
 
@@ -908,6 +945,30 @@ export function SideBrowserSettingsCard(props: SettingsCardProps): React.ReactEl
             invalid={invalid.shortcuts === true}
             onChange={next => { edit('shortcuts', next) }}
           />
+          <TextField
+            label={t('settings.agentTabCap')}
+            hint={t('settings.agentTabCapHint')}
+            text={draft('agentTabCap', String(value.agentTabCap))}
+            disabled={!snapshot.writable}
+            invalid={invalid.agentTabCap === true}
+            onChange={next => { edit('agentTabCap', next) }}
+          />
+          <TextField
+            label={t('settings.agentUploadRoots')}
+            hint={t('settings.agentUploadRootsHint')}
+            text={draft('agentUploadRoots', value.agentUploadRoots)}
+            multiline
+            disabled={!snapshot.writable}
+            invalid={invalid.agentUploadRoots === true}
+            onChange={next => { edit('agentUploadRoots', next) }}
+          />
+          <ToggleField
+            label={t('settings.agentTabSharing')}
+            hint={t('settings.agentTabSharingHint')}
+            checked={draft('agentTabSharing', String(value.agentTabSharing)) === 'true'}
+            disabled={!snapshot.writable}
+            onChange={next => { edit('agentTabSharing', String(next)) }}
+          />
           <div className={css.topBar}>
             <button
               type="button"
@@ -1092,6 +1153,23 @@ export function validate(field: string, text: string): unknown | null | undefine
       return parseShortcuts(trimmed).length === trimmed.split('\n').filter(line => line.trim() !== '').length
         ? trimmed
         : trimmed
+    case 'agentTabCap': {
+      if (trimmed === '') return null
+      const cap = Number(trimmed)
+      // 0 is a real choice here — "no cap" — so it must survive as a number
+      // rather than being confused with the empty field that means "unset".
+      if (!Number.isFinite(cap) || !Number.isInteger(cap)) return undefined
+      if (cap < 0 || cap > 20) return undefined
+      return cap
+    }
+    case 'agentUploadRoots':
+      // Free text, and deliberately unchecked beyond being a list: the Host is
+      // the one that has to resolve these paths, and a card that second-guessed
+      // its path syntax would reject directories the Host accepts.
+      if (trimmed === '') return null
+      return trimmed
+    case 'agentTabSharing':
+      return trimmed === 'true'
     default:
       return trimmed === '' ? null : trimmed
   }

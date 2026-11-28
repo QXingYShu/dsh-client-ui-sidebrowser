@@ -241,7 +241,7 @@ describe('model-facing announcement', () => {
     // Without this paragraph the model has no reason to suspect the browser
     // exists, and the tools stay undiscovered; the trigger words are what make
     // the announcement reachable from a Chinese or English request alike.
-    for (const tool of ['browser_open', 'browser_read', 'browser_act', 'browser_tabs', 'browser_screenshot']) {
+    for (const tool of ['browser_open', 'browser_read', 'browser_act', 'browser_tabs', 'browser_screenshot', 'browser_window']) {
       expect(SIDEBROWSER_GUIDANCE).toContain(tool)
     }
     expect(SIDEBROWSER_GUIDANCE).toContain('右侧栏')

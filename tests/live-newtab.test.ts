@@ -112,7 +112,7 @@ const SEEDED = 'seeded-a'
 
 /** A tracked tab row, as the driver stores one. */
 function tab(id: string, targetId: string, sessionId: string, selected: boolean): BrowserTabInfo {
-  return { id, targetId, sessionId, url: `https://${id}.example/`, title: id, selected }
+  return { id, name: id, targetId, sessionId, url: `https://${id}.example/`, title: id, selected }
 }
 
 /**

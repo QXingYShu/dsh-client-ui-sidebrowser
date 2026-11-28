@@ -22,6 +22,7 @@ import { BrowserError } from '../src/browser/driver.ts'
 export function makeTab(overrides: Partial<BrowserTabInfo> = {}): BrowserTabInfo {
   return {
     id: 'tab-1',
+    name: 'example',
     targetId: 'TARGET-1',
     sessionId: 'SESSION-1',
     url: 'https://example.com/',
@@ -45,11 +46,14 @@ export function makeSnapshot(overrides: Partial<PageSnapshot> = {}): PageSnapsho
 
 /** An extraction stub value. */
 export function makeExtracted(overrides: Partial<ExtractedText> = {}): ExtractedText {
+  const text = 'Example Domain\nThis domain is for use in illustrative examples.'
   return {
     title: 'Example Domain',
     url: 'https://example.com/',
-    text: 'Example Domain\nThis domain is for use in illustrative examples.',
+    text,
     truncated: false,
+    total: text.length,
+    offset: 0,
     ...overrides,
   }
 }
@@ -76,17 +80,37 @@ const DRIVER_METHODS = [
   'forward',
   'reload',
   'snapshot',
+  'findTab',
   'listTabs',
   'selectTab',
+  'renameTab',
+  'shareTab',
+  'claimTab',
   'closeTab',
+  'closeTabsByOwner',
   'click',
+  'hover',
+  'drag',
   'typeText',
   'pressKey',
   'scroll',
+  'scrollIntoView',
+  'focusElement',
+  'clearField',
+  'selectOptions',
+  'setChecked',
+  'setFileInputFiles',
+  'waitFor',
   'extractText',
+  'takePageIssues',
+  'elementBox',
   'captureScreenshot',
+  'captureElement',
   'captureScreenshotToFile',
+  'captureElementToFile',
   'deleteScreenshotFile',
+  'setWindowVisible',
+  'windowStatus',
   'dispose',
 ] as const
 
@@ -124,17 +148,41 @@ export function makeDriverStub(options: DriverStubOptions = {}): DriverStub {
     forward: async () => makeSnapshot(),
     reload: async () => makeSnapshot(),
     snapshot: async () => makeSnapshot(),
+    // Lookup mirrors the driver rule (an id or a name resolves to one tab) but not
+    // its failure shape: a test about tab-not-found overrides this with a throw.
+    findTab: async (tabId?: string) => (tabId === undefined ? makeTab() : makeTab({ id: tabId, name: tabId })),
     listTabs: async () => [makeTab()],
     selectTab: async (tabId: string) => makeTab({ id: tabId }),
+    renameTab: async (tabId: string, name: string) => makeTab({ id: tabId, name }),
+    shareTab: async (tabId: string, shared: boolean) => makeTab({ id: tabId, ...(shared ? { shared: true } : {}) }),
+    claimTab: async (tabId: string, owner: string) => makeTab({ id: tabId, owner }),
     closeTab: async () => undefined,
+    closeTabsByOwner: async () => [],
     click: async () => undefined,
+    hover: async () => undefined,
+    drag: async () => undefined,
     typeText: async () => undefined,
     pressKey: async () => undefined,
     scroll: async () => undefined,
+    scrollIntoView: async () => undefined,
+    focusElement: async () => undefined,
+    clearField: async () => undefined,
+    selectOptions: async (_selector: string, values: readonly string[]) => [...values],
+    setChecked: async (_selector: string, checked: boolean) => checked,
+    setFileInputFiles: async (_selector: string, files: readonly string[]) => files.length,
+    waitFor: async () => ({ waited: true, elapsedMs: 1, title: 'Example Domain', url: 'https://example.com/' }),
     extractText: async () => makeExtracted(),
+    // Nothing went wrong on the page, which is the common case and the reason
+    // every answer without this key still has to be exactly what it was.
+    takePageIssues: () => undefined,
+    elementBox: async () => ({ x: 0, y: 0, width: 10, height: 10, visible: true }),
     captureScreenshot: async () => 'QUJD',
+    captureElement: async () => 'QUJD',
     captureScreenshotToFile: async () => '/tmp/dsh-sidebrowser-shot.png',
+    captureElementToFile: async () => '/tmp/dsh-sidebrowser-shot-element.png',
     deleteScreenshotFile: async () => undefined,
+    setWindowVisible: async () => undefined,
+    windowStatus: () => ({ visible: false, running: false, owned: false, restarting: false }),
     dispose: async () => undefined,
   }
   const { overrides = {}, failure } = options

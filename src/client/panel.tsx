@@ -1034,6 +1034,17 @@ export function SideBrowserPanel(props: SideBrowserPanelProps): React.ReactEleme
             two rows of controls for one panel and a bottom edge busy enough to
             read as clutter; the toolbar already carries navigation, so this is
             where a panel control belongs. */}
+        <button
+          type="button"
+          className={css.iconButton}
+          title={`${t(browser.state?.windowVisible === true ? 'panel.window.hide' : 'panel.window.show')}\n${t('panel.window.restartHint')}`}
+          aria-label={t(browser.state?.windowVisible === true ? 'panel.window.hide' : 'panel.window.show')}
+          disabled={restarting}
+          data-active={browser.state?.windowVisible === true ? 'true' : undefined}
+          onClick={() => { void run(api.setWindowVisible(browser.state?.windowVisible !== true)) }}
+        >
+          {'▣'}
+        </button>
         {/* The typing strip's toggle. It lives with the other panel controls and
             opens a real input, because the bottom of the panel was just cleared
             on purpose and a permanent field down there would refill it. */}
@@ -1091,32 +1102,63 @@ export function SideBrowserPanel(props: SideBrowserPanelProps): React.ReactEleme
           control in the place it is already understood, and the foot of the panel
           is left quiet. */}
       <div className={css.tabStrip} role="tablist" aria-label={t('panel.tabs.title')}>
-        {tabStrip.tabs.map(tab => (
-          <span
-            key={tab.id}
-            className={css.tabChip}
-            data-active={tab.selected ? 'true' : 'false'}
-            role="tab"
-            aria-selected={tab.selected}
-            title={tab.url === '' ? tab.title : `${tab.title || tab.url}\n${tab.url}`}
-          >
-            <button
-              type="button"
-              className={css.tabChipLabel}
-              onClick={() => { void run(api.selectTab(tab.id)) }}
+        {tabStrip.tabs.map(tab => {
+          // The chip shows the tab's **name**, not the page title. A title is
+          // whatever the page happens to call itself — two Bing searches are two
+          // identically labelled chips, and a page that never sets one leaves an
+          // empty chip — while the name is the Host's stable handle, the same
+          // string a tool call uses. Everything the name cannot carry (the page's
+          // own title, who owns the tab, the address) goes in the hover text, one
+          // fact per line, with the blank ones dropped rather than left as gaps.
+          const chipLines = [
+            tab.name,
+            tab.title,
+            tab.owner === undefined ? '' : t('panel.tabs.owned', { owner: tab.owner }),
+            tab.url,
+          ].filter(line => line !== '')
+          return (
+            <span
+              key={tab.id}
+              className={css.tabChip}
+              data-active={tab.selected ? 'true' : 'false'}
+              role="tab"
+              aria-selected={tab.selected}
+              title={chipLines.join('\n')}
             >
-              {tab.title === '' ? tab.url : tab.title}
-            </button>
-            <button
-              type="button"
-              className={css.tabClose}
-              aria-label={t('panel.tabs.close', { title: tab.title || tab.url })}
-              onClick={() => { void run(api.closeTab(tab.id)) }}
-            >
-              {'×'}
-            </button>
-          </span>
-        ))}
+              <button
+                type="button"
+                className={css.tabChipLabel}
+                onClick={() => { void run(api.selectTab(tab.id)) }}
+              >
+                {/* `name` is non-empty by contract (api.ts falls back to the id),
+                    but the title is the more readable of the two if a Host ever
+                    ships a tab without one. */}
+                {tab.name === '' ? (tab.title === '' ? tab.url : tab.title) : tab.name}
+              </button>
+              {tab.shared === true && (
+                // Reuses the hint style rather than adding a class: the shared
+                // marker is tertiary-coloured small text, which is exactly what
+                // that class is, and a new class would need a CSS file this
+                // change is not allowed to touch.
+                <span
+                  className={css.hint}
+                  title={t('panel.tabs.shared')}
+                  aria-label={t('panel.tabs.shared')}
+                >
+                  {t('panel.tabs.shared')}
+                </span>
+              )}
+              <button
+                type="button"
+                className={css.tabClose}
+                aria-label={t('panel.tabs.close', { title: tab.name === '' ? (tab.title || tab.url) : tab.name })}
+                onClick={() => { void run(api.closeTab(tab.id)) }}
+              >
+                {'×'}
+              </button>
+            </span>
+          )
+        })}
         <button
           type="button"
           className={css.textButton}

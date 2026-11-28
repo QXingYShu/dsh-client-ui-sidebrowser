@@ -157,6 +157,33 @@ const SCROLL_CAPTURE_INTERVAL_MS = 66
 const SCROLL_CAPTURE_FAILURES = 3
 
 /**
+ * How long after a wheel the page is still allowed to be catching up, in ms.
+ *
+ * A wheel moves the compositor before the newly exposed region is rasterised, so a
+ * frame taken in that window carries a band of the page's own background across the
+ * top whose height is exactly the wheel's delta: measured on one wheel, a 40px
+ * scroll banded 8.0% of the frame, 160px 31.9%, 400px 79.7%. Every wait of 60 ms or
+ * more after that wheel was clean while the wait of 0 was not, so the band heals
+ * somewhere inside those 60 ms — and 60 is the smallest interval measured clean,
+ * hence the value here.
+ *
+ * Both capture and screencast are banded at the same instant, so no choice of
+ * source avoids this; the only thing that helps is not asking for a picture of a
+ * page that has not finished painting.
+ *
+ * What it costs: ticks landing inside this window are skipped, not captured and
+ * then dropped, because the point is not to ask for a picture of a page that is
+ * mid-paint at all. A gesture whose wheels are spaced wider than the window (the
+ * measured gate gesture spaces them 90 ms apart) still publishes roughly one frame
+ * in three; a gesture whose wheels arrive faster than the window suppresses every
+ * tick and the panel holds its last frame until the wheels stop — at which point
+ * {@link ScreencastBridge.stopScrollFallback} publishes a settled frame. Showing a
+ * stale picture during a fast flick is the lesser fault: it is what the screencast
+ * itself would do, where a band is a wrongly-painted picture that persists.
+ */
+const SCROLL_PAINT_SETTLE_MS = 60
+
+/**
  * Set `SIDEBROWSER_SCROLL_MODE=0` to keep the screencast for scroll gestures.
  *
  * Two callers. The scroll gate's control needs the pre-fix behaviour to be
@@ -302,6 +329,19 @@ interface ScrollFallback {
   inFlight: boolean
   /** Consecutive failures; at {@link SCROLL_CAPTURE_FAILURES} the fallback stands down. */
   failures: number
+  /**
+   * When the newest wheel was noted, in ms, for the {@link SCROLL_PAINT_SETTLE_MS}
+   * window. A capture asked for inside that window is a picture of a page that has
+   * not finished painting it, so the tick is skipped rather than published.
+   */
+  lastWheelAt: number
+  /**
+   * Set once the gesture is over and exactly one closing capture has been asked
+   * for. It is the frame that stays on the panel, so it must be a picture of a
+   * page that has gone still — which is why it is taken after the gesture rather
+   * than during it. Nothing else may be published after it.
+   */
+  closing: boolean
 }
 
 /**
@@ -816,10 +856,22 @@ export class ScreencastBridge {
     // racing whoever actually owns the live view.
     if (!this.active || this.target === undefined) return
     const fallback = this.scroll ?? this.beginScrollFallback()
+    // Timestamped here rather than at capture time: what matters is when the page
+    // was last asked to move, and a tick only learns about it afterwards.
+    fallback.lastWheelAt = Date.now()
+    // A wheel arriving while the closing frame was being waited for or taken means
+    // the gesture is under way again: that frame is no longer the end of anything,
+    // and the loop it stood down has to be started again. Without this a wheel that
+    // lands during the closing wait would leave the gesture with no capture loop at
+    // all — the fallback suppressing the screencast and nothing replacing it.
+    if (fallback.closing || fallback.tick === undefined) {
+      fallback.closing = false
+      this.armCaptureLoop(fallback)
+    }
     // Re-armed by every wheel, so it fires only once the gesture is really over.
     if (fallback.settle !== undefined) clearTimeout(fallback.settle)
     fallback.settle = setTimeout(() => {
-      this.stopScrollFallback()
+      this.stopScrollFallback(true)
     }, SCROLL_SETTLE_MS)
     // The Host must not be held open by a live view during shutdown.
     fallback.settle.unref?.()
@@ -834,13 +886,36 @@ export class ScreencastBridge {
    * @returns the fallback's state, for the caller to arm its settle timer on.
    */
   private beginScrollFallback(): ScrollFallback {
-    const fallback: ScrollFallback = { settle: undefined, tick: undefined, inFlight: false, failures: 0 }
+    const fallback: ScrollFallback = {
+      settle: undefined,
+      tick: undefined,
+      inFlight: false,
+      failures: 0,
+      // The wheel that raised this has only just been noted, so the paint-settle
+      // window starts here and the first tick or two are skipped.
+      lastWheelAt: Date.now(),
+      closing: false,
+    }
     this.scroll = fallback
+    this.armCaptureLoop(fallback)
+    return fallback
+  }
+
+  /**
+   * Put the capture loop on the beat, once.
+   *
+   * Idempotent, because two paths arm it: a gesture starting, and a wheel arriving
+   * while the closing frame is being waited for — the second has to undo the
+   * stand-down the settle timer did, or the fallback would go on suppressing the
+   * screencast with nothing left to publish.
+   * @param fallback - the fallback to drive.
+   */
+  private armCaptureLoop(fallback: ScrollFallback): void {
+    if (fallback.tick !== undefined) return
     fallback.tick = setInterval(() => {
       void this.captureFrame()
     }, SCROLL_CAPTURE_INTERVAL_MS)
     fallback.tick.unref?.()
-    return fallback
   }
 
   /**
@@ -850,13 +925,85 @@ export class ScreencastBridge {
    * here: the settle timer, `stop()`, and a run of failed captures. A capture
    * still on the wire is not awaited — it checks on its return that it is still
    * the fallback it started under, and drops the frame if it is not.
+   *
+   * With `closeWith` set, the gesture does not merely stop: the fallback stays in
+   * place, suppressing screencast frames, until one more capture has been taken of
+   * the page now that it has gone still, and that frame is published. That frame is
+   * the one the user is left looking at — with no clip to force a re-layout, the
+   * capture of a settled page is a finished picture — and since a still page makes
+   * the screencast push nothing at all, without it the last thing published would
+   * be whatever the final mid-gesture frame happened to be, band and all.
+   *
+   * The immediate stand-down stays the default because the other two callers are
+   * not ending a gesture: `stop()` is tearing the live view down and has already
+   * emptied the listeners this would publish into, and the failure path has just
+   * watched three captures in a row fail — asking for a fourth is the one thing
+   * that cannot help.
+   * @param closeWith - whether to publish a settled closing frame before standing
+   * down. Only the settle timer asks for it.
    */
-  private stopScrollFallback(): void {
+  private stopScrollFallback(closeWith = false): void {
     const fallback = this.scroll
     if (fallback === undefined) return
-    this.scroll = undefined
     if (fallback.settle !== undefined) clearTimeout(fallback.settle)
     if (fallback.tick !== undefined) clearInterval(fallback.tick)
+    if (!closeWith || fallback.closing) {
+      this.scroll = undefined
+      return
+    }
+    // The loop is disarmed but the fallback object stays, so `publish` keeps
+    // dropping screencast frames until the closing frame is on the screen.
+    fallback.settle = undefined
+    fallback.tick = undefined
+    fallback.closing = true
+    void this.closeScrollFallback(fallback)
+  }
+
+  /**
+   * Take and publish the one frame that ends a gesture.
+   *
+   * Deliberately still publishes through {@link publishCaptured}, so the closing
+   * frame carries the same size, ratio and `source` as the frames around it and
+   * nothing about the picture changes when the gesture ends.
+   *
+   * A failure here does not revive the fallback, does not throw, and does not
+   * re-arm anything: the browser is gone or busy, and the panel keeps whatever it
+   * last showed. The one thing this must never do is leave the fallback suppressing
+   * frames — hence the unconditional stand-down in `finally`.
+   * @param fallback - the fallback that is ending, as the identity check requires.
+   */
+  private async closeScrollFallback(fallback: ScrollFallback): Promise<void> {
+    // Normally already elapsed: the settle timer fired 250 ms after the last wheel
+    // and the paint window is 60. A caller that gets here sooner — a wheel landing
+    // in between, `stop()` racing the timer — waits the remainder rather than
+    // asking for a picture the page has not finished painting.
+    const remaining = fallback.lastWheelAt + SCROLL_PAINT_SETTLE_MS - Date.now()
+    if (remaining > 0) {
+      await new Promise<void>((resolve) => {
+        const wait = setTimeout(resolve, remaining)
+        wait.unref?.()
+      })
+    }
+    // A wheel arriving during the wait re-arms the loop and clears `closing`, which
+    // makes this frame belong to a gesture that is under way again.
+    if (this.scroll !== fallback || !fallback.closing) return
+    const tabId = this.target?.tabId
+    if (tabId === undefined) {
+      if (this.scroll === fallback) this.scroll = undefined
+      return
+    }
+    fallback.inFlight = true
+    try {
+      const data = await this.driver.captureFrame({ quality: this.quality }, tabId)
+      if (this.scroll !== fallback || !fallback.closing || this.target?.tabId !== tabId) return
+      this.publishCaptured(data, tabId)
+    } catch (error) {
+      fallback.failures += 1
+      this.report(error)
+    } finally {
+      fallback.inFlight = false
+      if (this.scroll === fallback) this.scroll = undefined
+    }
   }
 
   /**
@@ -871,8 +1018,21 @@ export class ScreencastBridge {
     const fallback = this.scroll
     const tabId = this.target?.tabId
     if (fallback === undefined || tabId === undefined || fallback.inFlight) return
+    // Skipped, not captured and then thrown away: a raw capture of a page inside
+    // its paint window is a banded picture, and there is no reason to make the
+    // driver produce one. See {@link SCROLL_PAINT_SETTLE_MS} — measured, a wheel
+    // moves the compositor about 60 ms before the newly exposed region is
+    // rasterised, and both capture and screencast are banded for that whole time.
+    if (Date.now() - fallback.lastWheelAt < SCROLL_PAINT_SETTLE_MS) return
     fallback.inFlight = true
     try {
+      // No clip and no beyond-viewport, deliberately, and this is the only caller
+      // that has to be this careful: it runs on a 66 ms beat for the length of a
+      // gesture, so anything it asks for the page re-lays-out for ~13 times a
+      // second. Naming neither is what measures to 0.00 `resize` events per
+      // capture where a clip plus the beyond-viewport rect measures 1.04-1.09 —
+      // and the compositor's own viewport is the panel's size anyway, because the
+      // live view keeps an `Emulation` device-metrics override in force.
       const data = await this.driver.captureFrame({ quality: this.quality }, tabId)
       // The fallback may have stood down, the tab may have moved, the bridge may
       // have stopped: all three mean this frame belongs to a picture that is no

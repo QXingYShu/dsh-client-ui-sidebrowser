@@ -225,6 +225,23 @@ function readNumber(source: Record<string, unknown>, key: string): number | unde
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
+/**
+ * Read an array of strings, dropping blank entries.
+ *
+ * Blank entries are dropped rather than kept so that a caller assembling the
+ * list in a UI loop cannot pass an empty option through as a selection attempt:
+ * an empty string *is* a legitimate `<option value="">` in the wild, so the
+ * driver must be the one to decide that, and it must not be handed one by
+ * accident. Anything that is not a string array reads as absent, so the caller
+ * reports a missing field instead of silently selecting nothing.
+ */
+function readStringArray(source: Record<string, unknown>, key: string): string[] | undefined {
+  const value = source[key]
+  if (!Array.isArray(value)) return undefined
+  const list = value.filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
+  return list.length === 0 ? undefined : list
+}
+
 /** Turn any thrown value into the `{ ok:false, code, error }` envelope the client expects. */
 function failureOf(error: unknown): { status: number, body: Record<string, unknown> } {
   if (error instanceof BrowserError) {
@@ -445,13 +462,14 @@ export function makeSidebrowserRoutes(
     // A panel told "the browser is restarting" needs no snapshot to act on, and
     // the next poll, seconds later, gets the real one.
     try {
-      return { ok: true, shortcuts: BROWSER_SHORTCUTS, restarting, ...(await driver.snapshot()) }
+      return { ok: true, shortcuts: BROWSER_SHORTCUTS, restarting, window: driver.windowStatus(), ...(await driver.snapshot()) }
     } catch (error) {
       if (!restarting) throw error
       return {
         ok: true,
         shortcuts: BROWSER_SHORTCUTS,
         restarting,
+        window: driver.windowStatus(),
         phase: 'starting',
         url: '',
         title: '',
@@ -469,9 +487,10 @@ export function makeSidebrowserRoutes(
    * with the session intact, and they ask again to put it away.
    */
   const windowMode = post('window', async body => {
-    const show = readBoolean(body, 'show') === true
+    const show = readBoolean(body, 'show')
+    if (show === undefined) throw new BrowserError('show-required', 'pass show: true or show: false')
     await driver.setWindowVisible(show)
-    return { ok: true, visible: show }
+    return { ok: true, ...driver.windowStatus() }
   })
 
   const navigate = post('navigate', async body => {
@@ -493,7 +512,19 @@ export function makeSidebrowserRoutes(
   const openTab = post('tabs/open', async body => {
     const url = readString(body, 'url') ?? readString(body, 'target')
     if (url === undefined) throw new BrowserError('bad-url', 'pass a url or a known shortcut name')
-    return { ok: true, tab: await driver.open(url) }
+    // A tab opened from the strip is the user's tab, so it carries no owner -
+    // only the agent tools stamp one, and that is the whole basis of the
+    // ownership rule. The two extras here are the user's own choices: what the
+    // chip says, and whether other conversations may look at it.
+    const name = readString(body, 'name')
+    const shared = readBoolean(body, 'shared')
+    return {
+      ok: true,
+      tab: await driver.open(url, {
+        ...(name === undefined ? {} : { name }),
+        ...(shared === undefined ? {} : { shared }),
+      }),
+    }
   })
 
   const closeTab = post('tabs/close', async body => {
@@ -507,6 +538,38 @@ export function makeSidebrowserRoutes(
     const tabId = readString(body, 'tabId')
     if (tabId === undefined) throw new BrowserError('tab-id-required', 'pass a tabId')
     return { ok: true, tab: await driver.selectTab(tabId) }
+  })
+
+  /**
+   * Rename a tab.
+   *
+   * The name is the handle every other call may use in place of the id, so a
+   * rename invalidates no stored id and needs no rebroadcast: the panel re-reads
+   * the strip, and an agent that memorised a name simply uses the new one. The
+   * answer carries the tab rather than a bare ack, so the strip can render the
+   * result of the rename without a second round trip to `/tabs`.
+   */
+  const renameTab = post('tabs/rename', async body => {
+    const tabId = readString(body, 'tabId')
+    if (tabId === undefined) throw new BrowserError('tab-id-required', 'pass a tabId')
+    const name = readString(body, 'name')
+    if (name === undefined) throw new BrowserError('tab-name-required', 'pass the new name for this tab')
+    return { ok: true, tab: await driver.renameTab(tabId, name) }
+  })
+
+  /**
+   * Publish a tab to other conversations, or take it back.
+   *
+   * `shared` is required rather than defaulted: this is a privacy switch, and a
+   * missing field silently answering "true" would be the one failure mode with
+   * no visible symptom - two agents reading each other's logged-in pages.
+   */
+  const shareTab = post('tabs/share', async body => {
+    const tabId = readString(body, 'tabId')
+    if (tabId === undefined) throw new BrowserError('tab-id-required', 'pass a tabId')
+    const shared = readBoolean(body, 'shared')
+    if (shared === undefined) throw new BrowserError('shared-required', 'pass shared: true or shared: false')
+    return { ok: true, tab: await driver.shareTab(tabId, shared) }
   })
 
   /**
@@ -591,6 +654,9 @@ export function makeSidebrowserRoutes(
 
   const text = post('text', async body => {
     const maxChars = readNumber(body, 'maxChars')
+    const offset = readNumber(body, 'offset')
+    const selector = readString(body, 'selector')
+    const find = readString(body, 'find')
     return {
       ok: true,
       ...(await driver.extractText({
@@ -600,6 +666,11 @@ export function makeSidebrowserRoutes(
         // its own insert, the DeepSeek bridge looking for the latest turn) must
         // say so, or a long page answers about its top instead.
         ...(readBoolean(body, 'fromEnd') === true ? { fromEnd: true } : {}),
+        // Paging and scoping are what let a long page be read in pieces instead
+        // of raising the cap, which would flood a caller's context in one go.
+        ...(offset === undefined ? {} : { offset }),
+        ...(selector === undefined ? {} : { selector }),
+        ...(find === undefined ? {} : { find }),
       }, readString(body, 'tabId'))),
     }
   })
@@ -685,6 +756,58 @@ export function makeSidebrowserRoutes(
         await driver.scroll(deltaY, tabId)
         return { ok: true, operation, ...(await driver.snapshot(tabId)) }
       }
+      case 'hover': {
+        const selector = readString(body, 'selector')
+        const x = readNumber(body, 'x')
+        const y = readNumber(body, 'y')
+        await driver.hover({
+          ...(selector === undefined ? {} : { selector }),
+          ...(x === undefined ? {} : { x }),
+          ...(y === undefined ? {} : { y }),
+          ...(tabId === undefined ? {} : { tabId }),
+        })
+        return { ok: true, operation, ...(await driver.snapshot(tabId)) }
+      }
+      case 'scroll-into-view': {
+        const selector = readString(body, 'selector')
+        if (selector === undefined) throw new BrowserError('selector-required', 'pass a selector')
+        await driver.scrollIntoView(selector, tabId)
+        return { ok: true, operation, ...(await driver.snapshot(tabId)) }
+      }
+      case 'focus': {
+        const selector = readString(body, 'selector')
+        if (selector === undefined) throw new BrowserError('selector-required', 'pass a selector')
+        await driver.focusElement(selector, tabId)
+        return { ok: true, operation, ...(await driver.snapshot(tabId)) }
+      }
+      case 'clear': {
+        const selector = readString(body, 'selector')
+        if (selector === undefined) throw new BrowserError('selector-required', 'pass a selector')
+        await driver.clearField(selector, tabId)
+        return { ok: true, operation, ...(await driver.snapshot(tabId)) }
+      }
+      case 'select': {
+        const selector = readString(body, 'selector')
+        if (selector === undefined) throw new BrowserError('selector-required', 'pass a selector')
+        const values = readStringArray(body, 'values') ?? (readString(body, 'value') === undefined ? undefined : [readString(body, 'value') as string])
+        if (values === undefined) throw new BrowserError('values-required', 'pass values: [..] or value')
+        return { ok: true, operation, selected: await driver.selectOptions(selector, values, tabId) }
+      }
+      case 'set-checked': {
+        const selector = readString(body, 'selector')
+        if (selector === undefined) throw new BrowserError('selector-required', 'pass a selector')
+        const checked = readBoolean(body, 'checked')
+        if (checked === undefined) throw new BrowserError('checked-required', 'pass checked: true or checked: false')
+        return { ok: true, operation, checked: await driver.setChecked(selector, checked, tabId) }
+      }
+      case 'upload': {
+        // Deliberately *not* wired here, even though the driver can do it. This
+        // route is reachable from anything running in the panel's origin, and
+        // uploading reads arbitrary local files into a page - the one operation
+        // where a compromised client would leak the disk rather than the page.
+        // The agent tool path keeps it, behind the upload-roots whitelist.
+        throw new BrowserError('unknown-operation', 'upload is only available through the browser_act tool, which checks the configured upload roots')
+      }
       case 'read': {
         const maxChars = readNumber(body, 'maxChars')
         return {
@@ -702,7 +825,7 @@ export function makeSidebrowserRoutes(
   })
 
   // The route table. Grouped by what the caller is, because the flat list reads
-  // as twenty-three unrelated names and the grouping is the only thing that says
+  // as a flat list of unrelated names and the grouping is the only thing that says
   // which ones the panel polls and which ones it only calls deliberately:
   //
   // - configuration and state the panel reads at startup
@@ -725,6 +848,8 @@ export function makeSidebrowserRoutes(
     openTab,
     closeTab,
     selectTab,
+    renameTab,
+    shareTab,
     screenshot,
     frame,
     reveal,

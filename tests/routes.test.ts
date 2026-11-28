@@ -252,7 +252,9 @@ it('registers every documented endpoint under one prefix', () => {
       `${SIDEBROWSER_API_PREFIX}/tabs`,
       `${SIDEBROWSER_API_PREFIX}/tabs/close`,
       `${SIDEBROWSER_API_PREFIX}/tabs/open`,
+      `${SIDEBROWSER_API_PREFIX}/tabs/rename`,
       `${SIDEBROWSER_API_PREFIX}/tabs/select`,
+      `${SIDEBROWSER_API_PREFIX}/tabs/share`,
       `${SIDEBROWSER_API_PREFIX}/text`,
       `${SIDEBROWSER_API_PREFIX}/type`,
       `${SIDEBROWSER_API_PREFIX}/window`,
@@ -569,6 +571,129 @@ describe('route behaviour', () => {
     }))
     expect(recorded.status).toBe(200)
     expect(recorded.body).toMatchObject({ ok: true, tabId: 'tab-1', tabs: [] })
+  })
+
+  it('forwards the name and the share flag when the strip opens a tab', async () => {
+    // Both are the user's own choices on the + button's dialog. Dropping them
+    // here would leave the tab nameless and private while the UI said otherwise.
+    const { driver, spies } = makeDriverStub()
+    await call(makeRoutes(driver), `${SIDEBROWSER_API_PREFIX}/tabs/open`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { url: 'https://example.com/', name: 'pricing', shared: true },
+    }))
+    expect(spies.open).toHaveBeenCalledWith('https://example.com/', { name: 'pricing', shared: true })
+  })
+
+  it('opens a plain tab when neither extra is given, so the old body still works', async () => {
+    // The route took one field for its whole life; a caller that has not been
+    // taught the extras must not be handed a default it never asked for.
+    const { driver, spies } = makeDriverStub()
+    await call(makeRoutes(driver), `${SIDEBROWSER_API_PREFIX}/tabs/open`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { url: 'https://example.com/' },
+    }))
+    expect(spies.open).toHaveBeenCalledWith('https://example.com/', {})
+  })
+
+  it('renames a tab and answers with the tab, not a bare ack', async () => {
+    // The strip renders the result; a bare ok would force a second read and a
+    // visible flicker if the two disagree.
+    const { driver, spies } = makeDriverStub()
+    const recorded = await call(makeRoutes(driver), `${SIDEBROWSER_API_PREFIX}/tabs/rename`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { tabId: 'tab-1', name: 'login' },
+    }))
+    expect(recorded.body).toMatchObject({ ok: true, tab: { id: 'tab-1', name: 'login' } })
+    expect(spies.renameTab).toHaveBeenCalledWith('tab-1', 'login')
+  })
+
+  it('refuses a rename without a name rather than blanking the handle', async () => {
+    // An empty name would erase the only handle the strip and an agent share.
+    const { driver, spies } = makeDriverStub()
+    const recorded = await call(makeRoutes(driver), `${SIDEBROWSER_API_PREFIX}/tabs/rename`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { tabId: 'tab-1' },
+    }))
+    expect(recorded.body).toMatchObject({ ok: false, code: 'tab-name-required' })
+    expect(spies.renameTab).not.toHaveBeenCalled()
+  })
+
+  it('requires an explicit share flag, so privacy is never changed by omission', async () => {
+    // The one switch whose defaulted value would be silently wrong: an absent
+    // field read as `true` would publish a logged-in page to every session.
+    const { driver, spies } = makeDriverStub()
+    const routes = makeRoutes(driver)
+    const missing = await call(routes, `${SIDEBROWSER_API_PREFIX}/tabs/share`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { tabId: 'tab-1' },
+    }))
+    expect(missing.body).toMatchObject({ ok: false, code: 'shared-required' })
+    expect(spies.shareTab).not.toHaveBeenCalled()
+
+    const shared = await call(routes, `${SIDEBROWSER_API_PREFIX}/tabs/share`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { tabId: 'tab-1', shared: false },
+    }))
+    expect(shared.body).toMatchObject({ ok: true })
+    expect(spies.shareTab).toHaveBeenCalledWith('tab-1', false)
+  })
+
+  it('pages and scopes /text instead of raising the cap', async () => {
+    // Paging is the cheap way to read a long page; a caller that can only raise
+    // maxChars floods its own context in one call.
+    const { driver, spies } = makeDriverStub()
+    await call(makeRoutes(driver), `${SIDEBROWSER_API_PREFIX}/text`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { offset: 400, selector: 'main', find: 'total' },
+    }))
+    expect(spies.extractText).toHaveBeenCalledWith(
+      { includeInventory: false, offset: 400, selector: 'main', find: 'total' },
+      undefined,
+    )
+  })
+
+  it('keeps upload off the route surface, because it reads the disk', async () => {
+    // Every other operation in this switch moves data between the page and the
+    // caller. Upload is the one that turns a page into a file read, so it stays
+    // behind the tool layer's upload-roots whitelist and is not reachable from a
+    // script running in the panel's origin.
+    const { driver, spies } = makeDriverStub()
+    const recorded = await call(makeRoutes(driver), `${SIDEBROWSER_API_PREFIX}/eval-safe`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { operation: 'upload', selector: '#file', files: ['/etc/passwd'] },
+    }))
+    expect(recorded.status).toBe(400)
+    expect(recorded.body).toMatchObject({ ok: false, code: 'unknown-operation' })
+    expect(spies.setFileInputFiles).not.toHaveBeenCalled()
+  })
+
+  it('selects options on /eval-safe from either an array or one value', async () => {
+    // The panel sends one value; a script that has a list sends the list. Both
+    // reach the same driver call, so the driver keeps one code path.
+    const { driver, spies } = makeDriverStub()
+    const routes = makeRoutes(driver)
+    const many = await call(routes, `${SIDEBROWSER_API_PREFIX}/eval-safe`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { operation: 'select', selector: '#size', values: ['s', 'm'] },
+    }))
+    expect(many.body).toMatchObject({ ok: true, selected: ['s', 'm'] })
+    expect(spies.selectOptions).toHaveBeenCalledWith('#size', ['s', 'm'], undefined)
+
+    const one = await call(routes, `${SIDEBROWSER_API_PREFIX}/eval-safe`, sameOrigin({
+      method: 'POST',
+      contentType: 'application/json',
+      body: { operation: 'select', selector: '#size', value: 'm' },
+    }))
+    expect(one.body).toMatchObject({ ok: true, selected: ['m'] })
   })
 
   it('treats a blank url field as absent rather than navigating to it', async () => {

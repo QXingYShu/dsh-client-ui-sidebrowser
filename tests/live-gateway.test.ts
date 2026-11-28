@@ -1615,30 +1615,45 @@ describe('source replacement ordering', () => {
     expect(driver.setDeviceMetrics).toHaveBeenCalledTimes(1)
   })
 
-  it('releases the viewport when the source is detached while streaming', async () => {
+  it('keeps a watching viewer\'s size when the source is detached, and gives it back when that viewer goes', async () => {
     // Detaching used to leave the emulation override applied with nothing
     // streaming, and `stopSourceIfIdle` would never run to clear it while a poll
     // viewer was still attached — so the user's own Chrome sat at panel width
     // with no screencast to explain why.
+    //
+    // The answer is not to wipe the override, though: a panel is still watching
+    // and it asked for that size. Detaching hands the page back to whoever still
+    // claims it, and the override goes when the last claim goes. Measured before
+    // this: a viewer watching at 750x658 had the source detached underneath it and
+    // the driver was told `undefined` while `viewerCount` was still 1.
     const driver = makeDriverFake()
     const source = makeSourceFake()
-    const gateway = makeGateway(driver.driver)
+    const gateway = makeGateway(driver.driver, { idleStopMs: 500 })
     gateway.attach(source.source)
     const host = await makeHttpHost(gateway)
 
     const controller = new AbortController()
     const pending = call(host.origin, `${LIVE_FRAME_PATH}?w=750&h=658&dpr=1&wait=3000`, { signal: controller.signal }).catch(() => undefined)
     await viewerCountIs(gateway, 1)
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 750, height: 658, deviceScaleFactor: 1 })
+
     gateway.attach(undefined)
+    await new Promise(resolve => { setTimeout(resolve, 120) })
+    expect(gateway.viewerCount).toBe(1)
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 750, height: 658, deviceScaleFactor: 1 })
+
+    // The detached source is deliberately NOT called again: it has been released,
+    // and reaching back into it is the ordering hazard this very change is about.
+    // Its own `stop()` already dropped the viewport it held.
+    expect(source.stop).toHaveBeenCalledTimes(1)
+
     controller.abort()
     await pending
-
-    // The driver's override is the thing that actually resized the page, so that
-    // is what has to be cleared. The detached source is deliberately NOT called:
-    // it has been released, and reaching back into it is the ordering hazard this
-    // very change is about. Its own `stop()` already dropped the viewport it held.
+    await waitUntil(
+      () => driver.setDeviceMetrics.mock.calls.at(-1)?.[0] === undefined,
+      'the override to be cleared once the last viewer has gone',
+    )
     expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith(undefined)
-    expect(source.stop).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -1852,5 +1867,182 @@ describe('a held frame never reaches a client', () => {
 
     source.emit({ data: degenerateData(), ...FRAME_BOX, tabId: 'tab-1' })
     await probe.waitFor(() => probe.binaries.length === 1, 'the first frame to arrive')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Who owns the size the page is at
+//
+// The emulation override resizes the *user's* page, and every caller of the poll
+// route can set it from a query string. Measured before this was pinned: a
+// one-off `?w=900&h=1200` on a page with no source attached left
+// `setDeviceMetrics` at `900x1200` for ever, because the only release path ran
+// through the screencast teardown and no screencast had ever started.
+//
+// The model these tests pin: a viewport belongs to the page but is *asked for*
+// by a viewer, so the ask is recorded per viewer, the newest ask is the one in
+// force, and a viewer that goes hands the page back to the next-newest ask — or
+// to nobody, which clears the override entirely.
+// ---------------------------------------------------------------------------
+
+describe('fetch transport: a viewer gives its size back', () => {
+  it('gives a one-off probe\'s size back when nothing follows the probe', async () => {
+    // The counter-example guard. No source, no socket, one request — the exact
+    // shape that used to strand the override: the probe is the only viewer, so
+    // its departure is the whole teardown path, and the page must not stay at
+    // the size it asked for.
+    const driver = makeDriverFake()
+    const gateway = makeGateway(driver.driver, { idleStopMs: 120 })
+    const host = await makeHttpHost(gateway)
+
+    expect((await call(host.origin, `${LIVE_FRAME_PATH}?w=900&h=1200&dpr=1&wait=0`)).status).toBe(204)
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 900, height: 1200, deviceScaleFactor: 1 })
+
+    await waitUntil(
+      () => driver.setDeviceMetrics.mock.calls.at(-1)?.[0] === undefined,
+      'the probe\'s size to be given back',
+    )
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith(undefined)
+  })
+
+  it('hands the page back to a viewer that is still there when a probe goes', async () => {
+    // Two viewers, two claims. The poll session's claim is given up and the
+    // socket's is still standing, so the page moves BACK rather than being
+    // cleared — the restore path, not just the release path. The socket holds
+    // the gateway open, so nothing here can reach the teardown that clears it.
+    const driver = makeDriverFake()
+    const source = makeSourceFake()
+    const gateway = makeGateway(driver.driver, { idleStopMs: 120 })
+    gateway.attach(source.source)
+    const sockets = await makeHost(gateway)
+    const host = await makeHttpHost(gateway)
+
+    const probe = await connect(`${sockets.origin}${LIVE_SOCKET_PATH}`)
+    probe.send({ t: 'hello', w: 800, h: 600, dpr: 1 })
+    await waitUntil(
+      () => driver.setDeviceMetrics.mock.calls.at(-1)?.[0]?.width === 800,
+      'the socket\'s size to be applied',
+    )
+
+    expect((await call(host.origin, `${LIVE_FRAME_PATH}?w=900&h=1200&dpr=1&wait=0`)).status).toBe(204)
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 900, height: 1200, deviceScaleFactor: 1 })
+
+    // The probe's session expires, and the page returns to the viewer whose
+    // claim is now newest.
+    await waitUntil(
+      () => driver.setDeviceMetrics.mock.calls.at(-1)?.[0]?.width === 800,
+      'the page to return to the socket viewer\'s size',
+    )
+    expect(gateway.viewerCount).toBe(1)
+    probe.close()
+  })
+
+  it('a watching panel takes its size back on its next poll', async () => {
+    // The poll transport has no identity to key on: every caller shares one
+    // anonymous session, so a probe cannot be told from a panel by anything on
+    // the wire. What bounds the damage is that the panel re-states its size on
+    // every request, so a larger one-off answer can only last until the panel
+    // asks again — and if the panel has gone, the claim dies with its session.
+    const driver = makeDriverFake()
+    const gateway = makeGateway(driver.driver, { idleStopMs: 120 })
+    const host = await makeHttpHost(gateway)
+
+    await call(host.origin, `${LIVE_FRAME_PATH}?w=750&h=658&dpr=1&wait=0`)
+    await call(host.origin, `${LIVE_FRAME_PATH}?w=900&h=1200&dpr=1&wait=0`)
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 900, height: 1200, deviceScaleFactor: 1 })
+
+    await call(host.origin, `${LIVE_FRAME_PATH}?w=750&h=658&dpr=1&wait=0`)
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 750, height: 658, deviceScaleFactor: 1 })
+  })
+
+  it('gives an explicit resize back too when nobody is watching', async () => {
+    // The same hole through the other door, and the one the booked defect did
+    // not name. `POST /live/viewport` takes no identity and acquires no viewer,
+    // so on a page nobody is watching it is the ONLY thing that ever names a
+    // size — and with no viewer to leave, no departure could ever release it.
+    // Measured before the expiry existed: with a source attached and zero
+    // viewers, the override stayed at 900x1200 for good.
+    const driver = makeDriverFake()
+    const source = makeSourceFake()
+    const gateway = makeGateway(driver.driver, { idleStopMs: 120 })
+    gateway.attach(source.source)
+    const host = await makeHttpHost(gateway)
+
+    const response = await postJson(host.origin, LIVE_VIEWPORT_PATH, JSON.stringify({ w: 900, h: 1200, dpr: 1 }))
+    expect(response.status).toBe(200)
+    expect(gateway.viewerCount).toBe(0)
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 900, height: 1200, deviceScaleFactor: 1 })
+
+    await waitUntil(
+      () => driver.setDeviceMetrics.mock.calls.at(-1)?.[0] === undefined,
+      'the explicit resize to be given back',
+    )
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith(undefined)
+  })
+
+  it('gives a watching panel its own size back after an explicit resize expires', async () => {
+    // The reviewer's F-D shape, and the assertion the old test got wrong. It used
+    // to assert the explicit size was still in force after four idle windows and
+    // call that "not expiring it out from under a watching panel" — but that is
+    // the failure, not the protection: the panel is left at a layout it never
+    // asked for. The explicit claim takes the highest sequence number, so leaving
+    // it in the map means `newestClaim` returns it for as long as the panel stays,
+    // and the panel's own claim can never win again.
+    //
+    // A viewer being present must not make the explicit claim permanent. It holds
+    // the page for one idle window and is then dropped, which replays the
+    // next-newest claim — the watching panel's own size.
+    const driver = makeDriverFake()
+    const gateway = makeGateway(driver.driver, { idleStopMs: 60 })
+    const host = await makeHttpHost(gateway)
+    const probe = await connect(`${(await makeHost(gateway)).origin}${LIVE_SOCKET_PATH}`)
+
+    probe.send({ t: 'hello', w: 400, h: 800, dpr: 1 })
+    await probe.waitText(message => message.t === 'hello-ok', 'the socket hello to be answered')
+    await waitUntil(
+      () => driver.setDeviceMetrics.mock.calls.at(-1)?.[0]?.width === 400,
+      'the viewer\'s own size to be in force',
+    )
+    expect(gateway.viewerCount).toBe(1)
+
+    await postJson(host.origin, LIVE_VIEWPORT_PATH, JSON.stringify({ w: 900, h: 1200, dpr: 1 }))
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 900, height: 1200, deviceScaleFactor: 1 })
+
+    // The viewer never leaves; the page must still come back to it.
+    await waitUntil(
+      () => driver.setDeviceMetrics.mock.calls.at(-1)?.[0]?.width === 400,
+      'the viewer\'s own size to be restored after the explicit resize expired',
+    )
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 400, height: 800, deviceScaleFactor: 1 })
+    expect(gateway.viewerCount).toBe(1)
+
+    probe.close()
+  })
+
+  it('lets a viewer that arrives after an explicit resize take the page over', async () => {
+    // The other order: POST first, viewer second. The explicit claim is the older
+    // one here, so the viewer's own hello is already the newest claim and there is
+    // nothing to restore — the point is that neither order leaves the page at a
+    // size the watching panel did not ask for.
+    const driver = makeDriverFake()
+    const gateway = makeGateway(driver.driver, { idleStopMs: 60 })
+    const host = await makeHttpHost(gateway)
+
+    await postJson(host.origin, LIVE_VIEWPORT_PATH, JSON.stringify({ w: 900, h: 1200, dpr: 1 }))
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 900, height: 1200, deviceScaleFactor: 1 })
+
+    const probe = await connect(`${(await makeHost(gateway)).origin}${LIVE_SOCKET_PATH}`)
+    probe.send({ t: 'hello', w: 400, h: 800, dpr: 1 })
+    await probe.waitText(message => message.t === 'hello-ok', 'the socket hello to be answered')
+
+    await waitUntil(
+      () => driver.setDeviceMetrics.mock.calls.at(-1)?.[0]?.width === 400,
+      'the newly arrived viewer\'s size to be in force',
+    )
+    await new Promise(resolve => { setTimeout(resolve, 200) })
+    expect(driver.setDeviceMetrics).toHaveBeenLastCalledWith({ width: 400, height: 800, deviceScaleFactor: 1 })
+    expect(gateway.viewerCount).toBe(1)
+
+    probe.close()
   })
 })

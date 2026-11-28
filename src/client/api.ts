@@ -41,6 +41,23 @@ export interface BrowserTab {
   title: string
   /** Whether this is the tab commands act on. Note: the flag is `selected`. */
   selected: boolean
+  /**
+   * Stable, human-readable handle the Host allocated for this tab (`bing-com`,
+   * `tab-2`), and the text the tab strip shows.
+   *
+   * Guaranteed non-empty even against a Host that has not started reporting one:
+   * the id stands in, so no caller renders an empty chip or invents a label.
+   */
+  name: string
+  /**
+   * The session that opened this tab, or absent for a tab the user opened.
+   *
+   * Ownership is what decides who may drive it: a tab is private to its owner
+   * unless it is {@link BrowserTab.shared}.
+   */
+  owner?: string
+  /** Whether sessions other than the owner may see and drive this tab. */
+  shared?: boolean
 }
 
 /** The Host browser's lifecycle, as this client derives it from `/state`. */
@@ -89,6 +106,10 @@ export interface HostBrowserState {
    * as false rather than as an unknown the panel has to handle.
    */
   restarting?: boolean
+  /** Real desktop window state; absent on an older Host. */
+  windowVisible?: boolean
+  /** Whether the plugin owns Chrome and may relaunch it. */
+  windowOwned?: boolean
 }
 
 /** One captured frame, as the screenshot stream shapes it. */
@@ -406,17 +427,13 @@ function reasonText(reason: unknown): string {
   return String(reason)
 }
 
-/**
- * Read the frame header that says how wide the page's content wants to be.
- *
- * Structural, like the cursor: the Host owns the header's name and the meaning of
- * its value, and reading it this way means the plumbing is already in place the
- * moment that route starts sending it, with nothing here to change. Absent is the
- * normal case for a page that fits, and it is deliberately not zero — "the page
- * fits" and "the Host has not measured" are different answers.
- * @param response - the live frame response.
- * @returns the CSS width the content needs, or undefined when unreported.
- */
+/** The geometry headers, and the field each one fills. */
+const GEOMETRY_HEADERS: readonly (readonly [string, string])[] = [
+  ['layoutWidth', 'x-dsh-layout-width'],
+  ['layoutHeight', 'x-dsh-layout-height'],
+  ['contentWidth', 'x-dsh-content-width'],
+]
+
 /**
  * Read the frame headers that say how the page is really laid out.
  *
@@ -432,16 +449,22 @@ function reasonText(reason: unknown): string {
  *
  * `contentWidth` is absent when the page **fits**, and that is a positive
  * statement — "no widening needed" — not "the measurement did not arrive".
- * @param response - the live frame response.
+ *
+ * They arrive as **headers**, like every other part of the page's identity on
+ * this transport, because the body has to stay a frame. That is the whole of
+ * this function's job: the three names above are the Host's, and the frame's
+ * own size cannot answer either question they do.
+ * @param header - reads a header by lower-case name, as `Headers.get` does.
  * @returns whatever the Host reported, with absent fields left absent.
  */
-function readGeometry(response: LiveFrameResponse): Record<string, number> {
-  if (response.kind !== 'frame') return {}
-  const raw = response as Record<string, unknown>
+function readGeometry(header: (name: string) => string | null | undefined): Record<string, number> {
   const out: Record<string, number> = {}
-  for (const field of ['layoutWidth', 'layoutHeight', 'contentWidth']) {
-    const value = raw[field]
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) out[field] = Math.round(value)
+  for (const [field, name] of GEOMETRY_HEADERS) {
+    // `Number(null)` and `Number('')` are both 0 and a real measurement is never
+    // zero, so the single `> 0` test drops "absent" and "nonsense" together —
+    // the same rule `pickGeometry` applies on the panel side.
+    const value = Number(header(name))
+    if (Number.isFinite(value) && value > 0) out[field] = Math.round(value)
   }
   return out
 }
@@ -577,7 +600,9 @@ export class SideBrowserApi {
     // this client giving up on the request; treating it as idle keeps the poll
     // alive instead of spending a retry on it.
     if (data.byteLength === 0) return { ok: true, value: { kind: 'idle', meta } }
-    return { ok: true, value: { kind: 'frame', meta, data, ...readGeometry({ kind: 'frame', meta, data }) } }
+    // Read from the response's own headers, which is where the Host puts them:
+    // reading them off the object being built here can only ever return nothing.
+    return { ok: true, value: { kind: 'frame', meta, data, ...readGeometry(name => response.headers.get(name)) } }
   }
 
   /**
@@ -644,6 +669,11 @@ export class SideBrowserApi {
     const raw = value as Record<string, unknown>
     const id = SideBrowserApi.str(raw.id)
     if (id === '') return undefined
+    // A blank name is treated as absent and the id stands in. The Host promises
+    // a non-empty handle, but a strip of nameless chips is a worse failure than
+    // an ugly one, and this is the single place every tab record passes through.
+    const name = SideBrowserApi.str(raw.name)
+    const owner = SideBrowserApi.str(raw.owner)
     return {
       id,
       targetId: SideBrowserApi.str(raw.targetId),
@@ -651,6 +681,11 @@ export class SideBrowserApi {
       url: SideBrowserApi.str(raw.url),
       title: SideBrowserApi.str(raw.title),
       selected: SideBrowserApi.bool(raw.selected),
+      name: name === '' ? id : name,
+      // Absent rather than empty: `owner` decides privacy, and a blank string
+      // would read as "owned by nobody in particular" instead of "user-opened".
+      ...(owner === '' ? {} : { owner }),
+      shared: SideBrowserApi.bool(raw.shared),
     }
   }
 
@@ -721,6 +756,13 @@ async reportClient(report: Record<string, unknown>): Promise<boolean> {
         url: SideBrowserApi.str(raw.url),
         tab: SideBrowserApi.tab(raw.tab),
         shortcuts,
+        restarting: raw.restarting === true,
+        windowVisible: typeof (raw.window as { visible?: unknown } | undefined)?.visible === 'boolean'
+          ? (raw.window as { visible: boolean }).visible
+          : undefined,
+        windowOwned: typeof (raw.window as { owned?: unknown } | undefined)?.owned === 'boolean'
+          ? (raw.window as { owned: boolean }).owned
+          : undefined,
       },
     }
   }
@@ -732,6 +774,11 @@ async reportClient(report: Record<string, unknown>): Promise<boolean> {
    */
   async navigate(url: string, tabId?: string): Promise<SideBrowserResult<null>> {
     return this.post('/navigate', tabId === undefined ? { url } : { url, tabId })
+  }
+
+  /** Show or hide the real Chrome window for manual sign-in or verification. */
+  async setWindowVisible(show: boolean): Promise<SideBrowserResult<null>> {
+    return this.post('/window', { show })
   }
 
   /** Go back one entry in a tab's history. */
@@ -774,9 +821,25 @@ async reportClient(report: Record<string, unknown>): Promise<boolean> {
     }
   }
 
-  /** Open a new tab, and make it the command target. */
-  async openTab(url: string): Promise<SideBrowserResult<{ tab: BrowserTab | undefined }>> {
-    const result = await this.post<Record<string, unknown>>('/tabs/open', { url })
+  /**
+   * Open a new tab, and make it the command target.
+   *
+   * `name` and `shared` are optional and only sent when given, so a caller that
+   * wants a plain tab keeps sending the one field the route always took — and a
+   * Host that predates the two extras is not handed keys it would reject.
+   * @param url - the address, or a shortcut name the Host resolves.
+   * @param options - an explicit handle, and whether other sessions may see it.
+   * @returns the tab the Host opened.
+   */
+  async openTab(
+    url: string,
+    options: { name?: string; shared?: boolean } = {},
+  ): Promise<SideBrowserResult<{ tab: BrowserTab | undefined }>> {
+    const result = await this.post<Record<string, unknown>>('/tabs/open', {
+      url,
+      ...(options.name === undefined ? {} : { name: options.name }),
+      ...(options.shared === undefined ? {} : { shared: options.shared }),
+    })
     if (!result.ok) return result
     return { ok: true, value: { tab: SideBrowserApi.tab(result.value.tab) } }
   }
@@ -789,6 +852,37 @@ async reportClient(report: Record<string, unknown>): Promise<boolean> {
   /** Make one tab the command target. */
   async selectTab(tabId: string): Promise<SideBrowserResult<null>> {
     return this.post('/tabs/select', { tabId })
+  }
+
+  /**
+   * Give one tab a new handle.
+   *
+   * The name is the tab's identity in every tool call and in the strip, so the
+   * Host answers with the updated record rather than a bare `ok`: a caller that
+   * renames then renders has no second read to race.
+   * @param tabId - the tab to rename.
+   * @param name - the new handle, as the user typed it.
+   * @returns the tab as the Host now holds it.
+   */
+  async renameTab(tabId: string, name: string): Promise<SideBrowserResult<{ tab: BrowserTab | undefined }>> {
+    const result = await this.post<Record<string, unknown>>('/tabs/rename', { tabId, name })
+    if (!result.ok) return result
+    return { ok: true, value: { tab: SideBrowserApi.tab(result.value.tab) } }
+  }
+
+  /**
+   * Share one tab with other sessions, or take it back.
+   *
+   * Same shape as {@link renameTab}, and for the same reason: the answer is the
+   * tab's new record, so the strip can show the new state without a re-read.
+   * @param tabId - the tab to change.
+   * @param shared - whether sessions other than the owner may see and drive it.
+   * @returns the tab as the Host now holds it.
+   */
+  async setTabShared(tabId: string, shared: boolean): Promise<SideBrowserResult<{ tab: BrowserTab | undefined }>> {
+    const result = await this.post<Record<string, unknown>>('/tabs/share', { tabId, shared })
+    if (!result.ok) return result
+    return { ok: true, value: { tab: SideBrowserApi.tab(result.value.tab) } }
   }
 
   /**

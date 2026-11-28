@@ -24,18 +24,19 @@ export const zh = {
   'panel.nav.forward': '前进',
   'panel.nav.reload': '刷新',
   'panel.nav.stop': '停止',
+  'panel.window.show': '打开真实 Chrome 窗口（手动登录或完成安全验证）',
+  'panel.window.hide': '收起真实 Chrome 窗口，返回无窗口模式',
+  'panel.window.restartHint': '切换窗口会重启 Chrome；标签页会恢复，但未提交的文字可能丢失。',
   'panel.url.placeholder': '输入网址或搜索内容，回车打开',
   'panel.url.home': '主页',
-  // There is deliberately no "show the host window" affordance: the Host
-  // exposes no route that raises its window, and a button that silently did
-  // nothing would be worse than the honest copy below.
+  // The real window is available for manual sign-in and website security checks.
   'panel.windowOnDesktop': '页面在主机桌面的浏览器窗口中，这里是它的实时画面',
   'panel.windowOnDesktopShort': '实时画面 · 主机桌面上的浏览器窗口',
   'panel.connection.connecting': '正在连接主机浏览器…',
   'panel.connection.ready': '已连接',
   'panel.connection.lost': '与主机浏览器的连接断开，正在重试…',
   'panel.connection.restarting': '正在重启主机浏览器以匹配你的屏幕缩放（通常约 3 秒，网络或磁盘慢时会久一些；页面会重新载入，输入框里没提交的内容会丢失）…',
-  'panel.connection.unavailable': '主机上没有可用的浏览器窗口：{error}',
+  'panel.connection.unavailable': '主机上没有可用的浏览器窗口',
   'panel.text.toggle': '页面文本',
   'panel.text.show': '显示页面文本',
   'panel.text.hide': '隐藏页面文本',
@@ -79,6 +80,10 @@ export const zh = {
   'panel.tabs.new': '新标签页',
   'panel.tabs.empty': '没有浏览器标签页',
   'panel.tabs.active': '当前标签页：{title}',
+  // Shown on a chip whose tab other sessions may drive. Deliberately one short
+  // word: it sits inside a 132px chip next to the tab's own name.
+  'panel.tabs.shared': '共享',
+  'panel.tabs.owned': '由会话 {owner} 打开',
   'panel.autoReveal.short': '自动弹出',
   'panel.autoReveal.label': '自动弹出侧边浏览器',
   'panel.autoReveal.hint': '当你点“翻译”或“AI解释”，或者模型调用浏览器工具操作网页时，自动展开右侧栏。关掉之后，右侧栏只在你手动点按钮时才出现。',
@@ -178,6 +183,12 @@ export const zh = {
   'settings.shortcutsHint': '每行一条“名称 网址”。左侧栏浏览器里的快捷入口按钮由这里生成。',
   'settings.shortcutsInvalid': '第 {line} 行不是一个合法的网址',
   'settings.shortcutsSaved': '快捷入口已保存',
+  'settings.agentTabCap': '每个会话最多打开几个标签页',
+  'settings.agentTabCapHint': '模型一次最多能同时开着几个浏览器标签页，填 0 表示不限制；默认 8。超过上限时会先关掉它自己最早打开的那个。',
+  'settings.agentUploadRoots': '允许上传文件的目录',
+  'settings.agentUploadRootsHint': '模型只能从这些目录里取文件上传。多个目录用分号或逗号隔开，留空表示不允许上传。',
+  'settings.agentTabSharing': '新开的标签页默认对别的会话可见',
+  'settings.agentTabSharingHint': '关掉（默认）时，模型开的标签页只有它自己读得到；需要协作时它可以给某个标签页单独开共享。',
 
   // 独立于上面的 `panel.*`：那是 CDP 投屏标签页的文案，这是另一个 tab 的。
 }
@@ -190,6 +201,9 @@ export const en: Record<keyof typeof zh, string> = {
   'panel.nav.forward': 'Forward',
   'panel.nav.reload': 'Reload',
   'panel.nav.stop': 'Stop',
+  'panel.window.show': 'Show the real Chrome window (for manual sign-in or security checks)',
+  'panel.window.hide': 'Hide the real Chrome window and return to headless mode',
+  'panel.window.restartHint': 'Switching window modes restarts Chrome; tabs are restored, but unsubmitted text can be lost.',
   'panel.url.placeholder': 'Type a URL or a search, press Enter',
   'panel.url.home': 'Home',
   'panel.windowOnDesktop': 'The page is a real Chrome window on your desktop; this is its live view.',
@@ -198,7 +212,7 @@ export const en: Record<keyof typeof zh, string> = {
   'panel.connection.ready': 'Connected',
   'panel.connection.lost': 'Lost the host browser connection, retrying…',
   'panel.connection.restarting': 'Restarting the host browser to match your screen scale (usually about 3 s, longer on a slow disk or network; the page reloads and anything you had typed but not sent is lost)…',
-  'panel.connection.unavailable': 'No browser window is available on the host: {error}',
+  'panel.connection.unavailable': 'No browser window is available on the host',
   'panel.text.toggle': 'Page text',
   'panel.text.show': 'Show the page text',
   'panel.text.hide': 'Hide the page text',
@@ -232,6 +246,8 @@ export const en: Record<keyof typeof zh, string> = {
   'panel.tabs.new': 'New tab',
   'panel.tabs.empty': 'No browser tabs',
   'panel.tabs.active': 'Current browser tab: {title}',
+  'panel.tabs.shared': 'shared',
+  'panel.tabs.owned': 'opened by {owner}',
   'panel.autoReveal.short': 'Auto-open',
   'panel.autoReveal.label': 'Open the side browser automatically',
   'panel.autoReveal.hint': 'Expand the right sidebar when you press Translate or AI explain, and when the model drives the page with its browser tools. With this off the sidebar appears only when you open it yourself.',
@@ -327,6 +343,12 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.shortcutsHint': 'One “name URL” pair per line. These become the shortcut buttons in the sidebar browser.',
   'settings.shortcutsInvalid': 'Line {line} is not a usable URL',
   'settings.shortcutsSaved': 'Shortcuts saved',
+  'settings.agentTabCap': 'Tabs a session may open at once',
+  'settings.agentTabCapHint': 'How many browser tabs the model may keep open at the same time; 0 means no limit. The default is 8, and past the cap its oldest tab is closed first.',
+  'settings.agentUploadRoots': 'Directories uploads may come from',
+  'settings.agentUploadRootsHint': 'The model may only upload files from these directories. Separate several with semicolons or commas; leave blank to allow no uploads.',
+  'settings.agentTabSharing': 'Tabs an agent opens are visible to other conversations',
+  'settings.agentTabSharingHint': 'Off by default: a tab the model opens is readable only by the conversation that opened it. It can still share one tab at a time.',
 
   // Separate from `panel.*` above: those are the CDP tab's copy, this is another
   // tab's. The unsupported copy is what a web-profile user sees instead of a

@@ -1429,6 +1429,48 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
   /** The metrics in force, cleared with the emulation override. */
   let appliedMetrics: LiveMetrics | undefined
 
+  /**
+   * Each attached viewer's own viewport claim, newest wins.
+   *
+   * A viewport belongs to the page but it is *asked for* by a viewer, and every
+   * viewer that asks has one while only one of them can be in force. Recording
+   * the claim per viewer is what gives a departure somewhere to go: when the
+   * viewer that happened to ask last leaves, the page returns to the size of the
+   * one still watching, instead of being stranded at the size of a probe that has
+   * already gone.
+   */
+  const viewportClaims = new Map<object, { metrics: LiveMetrics, seq: number }>()
+
+  /** Monotonic claim order; the highest sequence is the claim in force. */
+  let viewportClaimSeq = 0
+
+  /**
+   * The long-poll transport's current viewer session.
+   *
+   * A poll is stateless by construction — every request is a new one — so the
+   * session is the run of requests that follow each other inside
+   * {@link IDLE_STOP_MS}, which is the same continuity the idle rule already uses
+   * to keep one screencast rather than one per frame. Held as an object identity
+   * so the claim can be keyed by it without the transport having to send an id.
+   */
+  let pollSession: object | undefined
+
+  /** Pending expiry of {@link pollSession}'s claim. */
+  let pollClaimTimer: NodeJS.Timeout | undefined
+
+  /**
+   * The claim made through the explicit `POST /live/viewport` route.
+   *
+   * A caller of that route has named a size deliberately rather than reported
+   * one, and it does not identify itself, so it gets a claim of its own. It is
+   * released with the last viewer like every other claim: a size nobody is
+   * watching must not outlive the watching.
+   */
+  const explicitClaim = {}
+
+  /** Pending expiry of {@link explicitClaim} while no viewer is present. */
+  let explicitClaimTimer: NodeJS.Timeout | undefined
+
   /** The installed source, or undefined until a bridge attaches one. */
   let source: ScreencastSource | undefined
 
@@ -1748,28 +1790,156 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
    * viewport it should capture, and the driver owns the emulation override that
    * actually resized the page. Clearing only one of them leaves the user's
    * Chrome stuck at panel width.
+   *
+   * Every claim goes with it, and that is the point of clearing them here rather
+   * than at each caller: this is the "nobody is watching any more" path, and a
+   * size that outlives the watching is exactly the pollution this model exists to
+   * prevent.
    */
   function releaseViewport(): void {
+    if (pollClaimTimer !== undefined) {
+      clearTimeout(pollClaimTimer)
+      pollClaimTimer = undefined
+    }
+    if (explicitClaimTimer !== undefined) {
+      clearTimeout(explicitClaimTimer)
+      explicitClaimTimer = undefined
+    }
+    pollSession = undefined
+    viewportClaims.clear()
     if (source !== undefined) void source.setViewport(undefined).catch(() => undefined)
     void driver.setDeviceMetrics(undefined).catch(() => undefined)
     appliedMetrics = undefined
   }
 
-  /** Stop the source and release the viewport once the last viewer has gone. */
+  /** Record one viewer's viewport claim; the newest claim is the one in force. */
+  function claimViewport(key: object, metrics: LiveMetrics): void {
+    viewportClaimSeq += 1
+    viewportClaims.set(key, { metrics, seq: viewportClaimSeq })
+  }
+
+  /** The newest claim, or undefined when no viewer has asked for a size. */
+  function newestClaim(): LiveMetrics | undefined {
+    let newest: { metrics: LiveMetrics, seq: number } | undefined
+    for (const claim of viewportClaims.values()) {
+      if (newest === undefined || claim.seq > newest.seq) newest = claim
+    }
+    return newest?.metrics
+  }
+
+  /**
+   * Hand the page back to whichever viewer still has a claim.
+   *
+   * This is the restore path a departure needs. Without it the page keeps the
+   * size of whichever viewer asked last — including a viewer that has already
+   * gone — and with a single one-off request that is forever: measured, a probe
+   * at `900x1200` on a page with no source attached left `setDeviceMetrics` at
+   * `900x1200` indefinitely, because the only release path was reached through
+   * the source teardown and no source had ever started.
+   */
+  function restoreClaimedViewport(): void {
+    const metrics = newestClaim()
+    if (metrics === undefined) {
+      releaseViewport()
+      return
+    }
+    void applyViewport(metrics).catch(() => undefined)
+  }
+
+  /** Drop one viewer's claim; the page moves to the next-newest claim, or to none. */
+  function dropClaim(key: object): void {
+    if (!viewportClaims.delete(key)) return
+    restoreClaimedViewport()
+  }
+
+  /** The claim key for the long-poll transport's current run of requests. */
+  function pollClaimKey(): object {
+    pollSession ??= {}
+    return pollSession
+  }
+
+  /**
+   * End the long-poll viewer's session, and with it its claim.
+   *
+   * A poll is stateless — every request is a new one — so its session is the run
+   * of requests that follow each other inside {@link IDLE_STOP_MS}, the same
+   * continuity the idle rule already uses to keep one screencast rather than one
+   * per frame. Keying the claim on that session is what lets a probe's size be
+   * given up on its own, without waiting for a socket or the source to go.
+   */
+  function endPollSession(): void {
+    if (pollClaimTimer !== undefined) {
+      clearTimeout(pollClaimTimer)
+      pollClaimTimer = undefined
+    }
+    const session = pollSession
+    pollSession = undefined
+    if (session !== undefined) dropClaim(session)
+  }
+
+  /** Give the long-poll session {@link IDLE_STOP_MS} to be followed by another request. */
+  function armPollClaimExpiry(): void {
+    if (pollClaimTimer !== undefined) clearTimeout(pollClaimTimer)
+    pollClaimTimer = setTimeout(() => { endPollSession() }, idleStopMs)
+    pollClaimTimer.unref?.()
+  }
+
+  /**
+   * Give an explicit resize {@link IDLE_STOP_MS} to be renewed by another one.
+   *
+   * The explicit route takes no identity and acquires no viewer, so it is the one
+   * claim with no departure of its own. Without an expiry it was stranded in both
+   * directions: measured, `POST /live/viewport {w:900,h:1200,dpr:1}` against an
+   * attached source with zero viewers left `setDeviceMetrics` at 900x1200 for good
+   * — no viewer would ever leave to release it — and with a viewer present it was
+   * worse, because `claimViewport` stamps a new sequence number on every request
+   * and `newestClaim` therefore returned the probe's size for as long as the panel
+   * stayed. Measured: the panel watched at 750x658, a probe posted 900x1200, and
+   * after four idle windows the page was still 900x1200 while `viewerCount` was 1.
+   *
+   * So the expiry is armed unconditionally, viewer or not. An explicit resize is a
+   * request, not a lock: it holds the page for one idle window and is then dropped,
+   * which replays the next-newest claim — the watching panel's own size — or
+   * releases the override when no claim is left. A caller that wants the size to
+   * last simply asks again inside that window.
+   */
+  function armExplicitClaimExpiry(): void {
+    if (explicitClaimTimer !== undefined) {
+      clearTimeout(explicitClaimTimer)
+      explicitClaimTimer = undefined
+    }
+    explicitClaimTimer = setTimeout(() => {
+      explicitClaimTimer = undefined
+      dropClaim(explicitClaim)
+    }, idleStopMs)
+    explicitClaimTimer.unref?.()
+  }
+
+  /**
+   * Stop the source and release the viewport once the last viewer has gone.
+   *
+   * The release is unconditional, and it has to be: the source is not always
+   * running when the last viewer leaves. A viewer can attach, announce a size and
+   * go before any source was ever installed, and an early return on `!sourceRunning`
+   * skipped the release in exactly that case — leaving the user's Chrome at a size
+   * nothing was watching and nothing would ever clear.
+   */
   function stopSourceIfIdle(): void {
     stopMetaTimer()
-    if (!sourceRunning) return
-    sourceRunning = false
-    const running = source
-    // Unsubscribed BEFORE `stop()`, because the source is allowed to clear its
-    // own listeners and a frame delivered during that teardown would be encoded
-    // and sent for a viewer that has already gone.
-    releaseFrames()
-    if (running === undefined) return
-    try {
-      running.stop()
-    } catch {
-      // A source that throws on stop is already broken; teardown continues.
+    const running = sourceRunning ? source : undefined
+    if (sourceRunning) {
+      sourceRunning = false
+      // Unsubscribed BEFORE `stop()`, because the source is allowed to clear its
+      // own listeners and a frame delivered during that teardown would be encoded
+      // and sent for a viewer that has already gone.
+      releaseFrames()
+    }
+    if (running !== undefined) {
+      try {
+        running.stop()
+      } catch {
+        // A source that throws on stop is already broken; teardown continues.
+      }
     }
     releaseViewport()
   }
@@ -1969,6 +2139,7 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
       })
       return
     }
+    claimViewport(socket, message)
     void applyViewport(message)
       .catch(() => undefined)
       .then(() => {
@@ -2019,6 +2190,10 @@ export function createLiveGateway(options: LiveGatewayOptions): LiveGateway {
   function releaseSocket(socket: WebSocket): void {
     if (!wsViewers.delete(socket)) return
     errorCounters.delete(socket)
+    // This viewer's own claim goes with it, and the page moves to whichever
+    // claim is now newest — another viewer's size, or none at all. Without this
+    // a probe that announced a size and closed left the page at it.
+    dropClaim(socket)
     // A closed socket is a departure, never a request finishing.
     release(true)
   }
@@ -2172,6 +2347,11 @@ function frameHeaders(frame: LatestFrame | undefined, meta: LiveMetaPayload, vie
         dpr: queryNumber(req, 'dpr') ?? base.dpr,
       })
     if (requested !== undefined) {
+      // Recorded as this viewer's claim BEFORE the apply, so the page has
+      // somewhere to return to if this viewer is the one that goes. The apply
+      // itself is unchanged: the claim is a record of who asked for what, not a
+      // second path to the driver.
+      claimViewport(pollClaimKey(), requested)
       // Started, then bounded. The apply keeps running in the background if it
       // outlasts the budget, so the page still reaches the size the panel asked
       // for; what is given up is only the right to hold the answer hostage. Cut
@@ -2184,6 +2364,10 @@ function frameHeaders(frame: LatestFrame | undefined, meta: LiveMetaPayload, vie
     }
 
     acquire()
+    // One more request means the session continues; a session nothing follows
+    // gives up its claim after the same window that ends an idle source, so a
+    // probe's size dies with the probe rather than with the page.
+    armPollClaimExpiry()
     let result: PollResult
     try {
       result = await waitForFrame(since, Math.max(0, due - Date.now()), res)
@@ -2373,6 +2557,12 @@ function frameHeaders(frame: LatestFrame | undefined, meta: LiveMetaPayload, vie
       writeJson(res, 200, { ok: false, error: 'a viewport needs finite w, h and dpr' })
       return
     }
+    // Named as a claim like every other size, so the page can be handed back to
+    // the watchers when this caller is through with it. It is not attached to any
+    // viewer — the route takes no identity — so it is the one claim with no
+    // departure of its own, and it is released with the last real viewer.
+    claimViewport(explicitClaim, metrics)
+    armExplicitClaimExpiry()
     await applyViewport(metrics).catch(() => undefined)
     // The clamped size, not the one asked for: the page is now at this one, and
     // a panel that thinks otherwise will keep sending the rejected size.
@@ -2441,12 +2631,19 @@ function frameHeaders(frame: LatestFrame | undefined, meta: LiveMetaPayload, vie
       }
       source = next
       if (next === undefined) {
-        // Detaching a RUNNING source releases the emulation override here rather
-        // than leaving it to the last viewer. Nothing is streaming any more, so
-        // waiting would mean the user's own Chrome sits at panel width with no
-        // screencast to explain why — and if a poll viewer is still attached, the
-        // viewer count never reaches zero and it would sit there indefinitely.
-        if (wasRunning) releaseViewport()
+        // Detaching a RUNNING source hands the page back here rather than leaving
+        // it to the last viewer: nothing is streaming any more, so waiting would
+        // mean the user's own Chrome sits at panel width with no screencast to
+        // explain why — and if a poll viewer is still attached the viewer count
+        // never reaches zero, so it would sit there indefinitely.
+        //
+        // Handed back to whoever still claims it, not wiped outright. Clearing
+        // every claim here released an override a watching panel was still using:
+        // measured, a panel watching at 750x658 had the source detached underneath
+        // it and the driver was told `undefined` while `viewerCount` was still 1 —
+        // the panel lost its layout until its next poll re-claimed. Releasing
+        // everything is the right answer only when no claim holder is left.
+        if (wasRunning) restoreClaimedViewport()
         return
       }
       // A source installed while a viewer is already attached has to come up

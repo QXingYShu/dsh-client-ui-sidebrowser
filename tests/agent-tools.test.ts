@@ -1,5 +1,5 @@
 /**
- * Tests for the five `browser_*` agent tools.
+ * Tests for the six `browser_*` agent tools.
  *
  * These tools are the only way the model reaches the user's logged-in browser,
  * so two properties matter more than anything else they do: every domain refusal
@@ -29,6 +29,9 @@ import { makeDriverStub, makeExtracted, makeSnapshot, makeTab } from './helpers.
  */
 const EXEC = {} as unknown as ToolRunContext
 
+/** An execution identity that names a conversation, for the ownership-shaped answers. */
+const ATTRIBUTED = { agent: { sessionId: 'CHAT-1' } } as unknown as ToolRunContext
+
 /** Every tool, built against a stub driver. */
 function tools(): ToolDefinition[] {
   return buildSidebrowserTools(makeDriverStub().driver)
@@ -42,12 +45,16 @@ function toolNamed(name: string, list: ToolDefinition[] = tools()): ToolDefiniti
 }
 
 /** Run one tool and return its canonical JSON value. */
-function run(tool: ToolDefinition, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  return tool.execute(args, EXEC) as Promise<Record<string, unknown>>
+function run(
+  tool: ToolDefinition,
+  args: Record<string, unknown>,
+  exec: ToolRunContext = EXEC,
+): Promise<Record<string, unknown>> {
+  return tool.execute(args, exec) as Promise<Record<string, unknown>>
 }
 
 describe('tool roster and schemas', () => {
-  it('registers exactly the five documented browser tools', () => {
+  it('registers exactly the six documented browser tools', () => {
     // The model discovers these by name; a rename or a dropped tool is a
     // behaviour change the announcement text would also have to match.
     expect(tools().map(tool => tool.name)).toEqual([...SIDEBROWSER_TOOL_NAMES])
@@ -89,19 +96,25 @@ describe('tool roster and schemas', () => {
     expect(required('browser_read')).toBeUndefined()
     expect(required('browser_screenshot')).toBeUndefined()
     expect(required('browser_tabs')).toBeUndefined()
+    expect(required('browser_window')).toEqual(['action'])
   })
 
   it('constrains browser_act to the actions it implements', () => {
     // The enum is the guard against a model inventing `browser_act(action:
     // "delete")`; every listed action must be a real branch in the handler.
     const action = (toolNamed('browser_act').parameters.properties as Record<string, { enum?: string[] }>).action
-    expect(action?.enum).toEqual(['navigate', 'click', 'type', 'key', 'scroll', 'back', 'forward', 'reload'])
+    expect(action?.enum).toEqual([
+      'navigate', 'click', 'doubleClick', 'rightClick', 'hover',
+      'type', 'key', 'scroll', 'scrollIntoView', 'focus', 'clear',
+      'select', 'setChecked', 'upload', 'drag', 'wait',
+      'back', 'forward', 'reload',
+    ])
   })
 
   it('constrains browser_tabs to the tab operations it implements', () => {
     // Same reasoning for the tab tool, whose `action` defaults to `list`.
     const action = (toolNamed('browser_tabs').parameters.properties as Record<string, { enum?: string[] }>).action
-    expect(action?.enum).toEqual(['list', 'open', 'close', 'select'])
+    expect(action?.enum).toEqual(['list', 'open', 'close', 'select', 'rename', 'share', 'close-mine'])
   })
 
   it('names the shortcuts a model is invited to pass, in the open tool description', () => {
@@ -240,14 +253,19 @@ describe('successful reads and reports', () => {
     // empty value would make the model think it opened a blank page.
     const { driver } = makeDriverStub({
       overrides: {
-        open: async () => makeTab({ id: 'tab-7', title: '', selected: true }),
+        open: async () => makeTab({ id: 'tab-7', title: '', selected: true, owner: 'CHAT-1' }),
         snapshot: async () => makeSnapshot({ title: 'DeepSeek', url: 'https://chat.deepseek.com/' }),
       },
     })
     const tool = toolNamed('browser_open', buildSidebrowserTools(driver))
-    await expect(run(tool, { url: 'deepseek' })).resolves.toEqual({
+    // Attributed on purpose: the owner in the answer is derived from the caller,
+    // so an unattributed call would answer "user" and this test would be proving
+    // the wrong thing.
+    await expect(run(tool, { url: 'deepseek' }, ATTRIBUTED)).resolves.toEqual({
       ok: true,
       tabId: 'tab-7',
+      name: 'example',
+      owner: 'you',
       title: 'DeepSeek',
       url: 'https://chat.deepseek.com/',
       selected: true,
@@ -276,7 +294,7 @@ describe('successful reads and reports', () => {
     // page it only partially saw.
     const { driver } = makeDriverStub({
       overrides: {
-        extractText: async () => makeExtracted({ title: 'Doc', url: 'https://example.com/doc', text: 'body text', truncated: true }),
+        extractText: async () => makeExtracted({ title: 'Doc', url: 'https://example.com/doc', text: 'body text', truncated: true, total: 9 }),
       },
     })
     const tool = toolNamed('browser_read', buildSidebrowserTools(driver))
@@ -286,6 +304,8 @@ describe('successful reads and reports', () => {
       url: 'https://example.com/doc',
       text: 'body text',
       truncated: true,
+      total: 'body text'.length,
+      offset: 0,
     })
   })
 
@@ -339,7 +359,7 @@ describe('successful reads and reports', () => {
     const { driver, spies } = makeDriverStub()
     const tool = toolNamed('browser_act', buildSidebrowserTools(driver))
     await run(tool, { action: 'scroll', deltaY: 1200 })
-    expect(spies.scroll).toHaveBeenCalledWith(1200, undefined)
+    expect(spies.scroll).toHaveBeenCalledWith(1200, 'tab-1')
   })
 
   it('projects a compact tab list, dropping the CDP session identifiers', async () => {
@@ -354,8 +374,39 @@ describe('successful reads and reports', () => {
     await expect(run(tool, { action: 'list' })).resolves.toEqual({
       ok: true,
       count: 1,
-      tabs: [{ id: 'tab-1', title: 'Example Domain', url: 'https://example.com/', selected: true }],
+      tabs: [{
+        id: 'tab-1',
+        name: 'example',
+        owner: 'user',
+        mine: false,
+        title: 'Example Domain',
+        url: 'https://example.com/',
+        selected: true,
+      }],
     })
+  })
+
+  it('projects the acted-on tab the same way the list does, so no session id leaks into an action', async () => {
+    // The act envelope spreads a page snapshot, and a snapshot carries the raw
+    // tab record — targetId and sessionId included. Handing those to the model
+    // invites it to pass one back as a tabId, which can never resolve; and now
+    // that a tab has an owner, a shared tab would also hand another
+    // conversation's session id to whoever may read it.
+    const { driver } = makeDriverStub({
+      overrides: { snapshot: async () => makeSnapshot({ tab: makeTab({ targetId: 'T1', sessionId: 'S1' }) }) },
+    })
+    const tool = toolNamed('browser_act', buildSidebrowserTools(driver))
+    const value = await run(tool, { action: 'click', selector: '#go' })
+    expect(value.tab).toEqual({
+      id: 'tab-1',
+      name: 'example',
+      owner: 'user',
+      mine: false,
+      title: 'Example Domain',
+      url: 'https://example.com/',
+      selected: true,
+    })
+    expect(JSON.stringify(value)).not.toContain('S1')
   })
 
   it('returns a file path for a screenshot rather than the image bytes', async () => {
@@ -376,9 +427,79 @@ describe('successful reads and reports', () => {
     const { driver, spies } = makeDriverStub()
     const tool = toolNamed('browser_screenshot', buildSidebrowserTools(driver))
     await run(tool, { scale: 0.01, fullPage: true })
-    expect(spies.captureScreenshotToFile).toHaveBeenCalledWith(undefined, true, 0.2)
+    expect(spies.captureScreenshotToFile).toHaveBeenCalledWith('tab-1', true, 0.2)
     spies.captureScreenshotToFile.mockClear()
     await run(tool, { scale: 9 })
-    expect(spies.captureScreenshotToFile).toHaveBeenCalledWith(undefined, false, 1)
+    expect(spies.captureScreenshotToFile).toHaveBeenCalledWith('tab-1', false, 1)
+  })
+})
+
+describe('what the page did wrong behind the answer', () => {
+  /** A failure the page reported, shaped as the driver would hand it over. */
+  const failedUpload = {
+    requests: [{
+      method: 'POST',
+      url: 'https://member.bilibili.com/x/upload',
+      status: 412,
+      body: '{"code":244001,"message":"请求过于频繁"}',
+    }],
+  }
+
+  it('attaches the failed request to an action answer, which is the whole point', async () => {
+    // The agent clicked upload, the tool said ok, and the page had already been
+    // told 244001 in a response body nobody read. This is that body arriving.
+    const { driver } = makeDriverStub({ overrides: { takePageIssues: () => failedUpload } })
+    const tool = toolNamed('browser_act', buildSidebrowserTools(driver))
+    const value = await run(tool, { action: 'click', selector: '#submit' })
+    expect(value['ok']).toBe(true)
+    expect(value['pageIssues']).toEqual(failedUpload)
+  })
+
+  it('attaches it to a read as well, because that is often the call after the failure', async () => {
+    const { driver } = makeDriverStub({ overrides: { takePageIssues: () => failedUpload } })
+    const tool = toolNamed('browser_read', buildSidebrowserTools(driver))
+    const value = await run(tool, {})
+    expect(value['pageIssues']).toEqual(failedUpload)
+  })
+
+  it('leaves the key out entirely when the page behaved', async () => {
+    // Not an empty object, not null: a key that is always present is a key the
+    // model has to interpret on every single call.
+    const { driver } = makeDriverStub()
+    const tool = toolNamed('browser_act', buildSidebrowserTools(driver))
+    const value = await run(tool, { action: 'click', selector: '#go' })
+    expect(Object.hasOwn(value, 'pageIssues')).toBe(false)
+  })
+
+  it('does not pile a network log onto a refusal that already explains itself', async () => {
+    // Two explanations of the same failed click, one of them about the page
+    // rather than about the argument, is how a model learns to retry instead of
+    // fixing the argument it got wrong.
+    const { driver } = makeDriverStub({
+      overrides: { takePageIssues: () => failedUpload, click: async () => { throw new Error('nope') } },
+    })
+    const tool = toolNamed('browser_act', buildSidebrowserTools(driver))
+    const value = await run(tool, { action: 'click' })
+    expect(value['ok']).toBe(false)
+    expect(Object.hasOwn(value, 'pageIssues')).toBe(false)
+  })
+
+  it('answers the action anyway when collecting the issues itself fails', async () => {
+    // The annotation is a bonus. A driver that cannot produce it must not turn
+    // a successful click into an error the model will retry forever.
+    const { driver } = makeDriverStub({
+      overrides: { takePageIssues: () => { throw new Error('session vanished mid-drain') } },
+    })
+    const tool = toolNamed('browser_act', buildSidebrowserTools(driver))
+    await expect(run(tool, { action: 'click', selector: '#go' })).resolves.toMatchObject({ ok: true, action: 'click' })
+  })
+
+  it('asks for the issues of the tab it just acted on, not whichever is selected', async () => {
+    // Acting on tab A while reading tab B's failures would make the answer
+    // confidently wrong, which is worse than silent.
+    const { driver, spies } = makeDriverStub()
+    const tool = toolNamed('browser_act', buildSidebrowserTools(driver))
+    await run(tool, { action: 'click', selector: '#go', tabId: 'tab-9' })
+    expect(spies.takePageIssues).toHaveBeenCalledWith('tab-9')
   })
 })
